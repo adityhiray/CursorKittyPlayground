@@ -1,0 +1,2 @@
+# CursorKitty Playground
+Keep desktop application window edges as the first platform source. All geometry and physics in kitty/physics.py must remain independent of PyObjC. Keep screen queries in kitty/app.py. Always preserve click-through behavior and use no network or screen capture by default. Run the included physics tests after changes. Only claim macOS UI testing if it actually ran on macOS. Add additional platform sources and adaptive behavior only after the baseline works.

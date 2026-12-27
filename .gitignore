@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+
+# Local editor and runtime state
+.vscode/*.log
+
+# Historical snapshots and bundled experiments
+backups/
+*.backup
+*.before_*
+*.v1
+kitty/behemot-cat.zip
+worker/build/

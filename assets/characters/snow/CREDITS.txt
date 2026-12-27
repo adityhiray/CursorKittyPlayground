@@ -1,0 +1,18 @@
+Behemot Cat by Alexandra Neville (alexandra.m.neville)
+Original downloadable model:
+https://sketchfab.com/3d-models/behemot-cat-f7bc7fac947548c8a99836f9edbf5755
+Licensed Creative Commons Attribution 4.0 International:
+https://creativecommons.org/licenses/by/4.0/
+
+Original model inspired by the artist Behemot Crta Stvari, credited by the model creator.
+https://www.instagram.com/behemot_crta_stvari/
+Original artwork: https://www.instagram.com/p/BzdCN0bJhCm/
+
+Modifications for CursorKitty: removed separate accessory meshes (skull, rope,
+lantern, candle, smoke and flame), unlit Shadow/Snow material variants,
+procedural mesh deformation poses, orbital viewpoint sprite rendering,
+transparent sprite alignment and contrast outline. The original cat mesh
+and painted features are retained. The model's CC BY licence remains applicable.
+Additional pose-fix modifications: folded limb centerline deformation, added
+resting haunch volumes, closed eyelid sprites, mirrored endpoint sprites and
+paired orbital intermediate frames for the asymmetrical sculpt.
