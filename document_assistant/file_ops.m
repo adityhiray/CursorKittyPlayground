@@ -5,6 +5,7 @@
 #import <fcntl.h>
 #import <stdio.h>
 #import <stdlib.h>
+#import <sys/file.h>
 #import <sys/stat.h>
 #import <unistd.h>
 
@@ -100,12 +101,126 @@ NSURL *CKResetDisposableSyntheticWorkspace(NSURL *appSupportDir, NSURL *bundledT
     return workspace;
 }
 
-NSArray<NSDictionary *> *CKLoadOperationJournal(NSURL *journalURL) {
-    NSData *data = [NSData dataWithContentsOfURL:journalURL];
-    if (!data) return @[];
-    id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil];
-    if (![obj isKindOfClass:NSArray.class]) return @[];
+static int CKAcquireJournalLock(NSURL *journalURL) {
+    if (!journalURL || !journalURL.isFileURL) return -1;
+    NSURL *lockURL = [journalURL.URLByDeletingLastPathComponent
+        URLByAppendingPathComponent:[journalURL.lastPathComponent stringByAppendingString:@".lock"]];
+    int fd = open(lockURL.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void CKReleaseJournalLock(int fd) {
+    if (fd >= 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+NSString *CKSHA256OfData(NSData *data) {
+    if (!data) return nil;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static BOOL CKIsValidSHA256Hex(NSString *value) {
+    if (![value isKindOfClass:NSString.class] || value.length != 64) return NO;
+    NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    return [[value stringByTrimmingCharactersInSet:hex] length] == 0;
+}
+
+static BOOL CKValidateJournalEntrySchema(id item, NSString **errorOut) {
+    if (![item isKindOfClass:NSDictionary.class]) {
+        if (errorOut) *errorOut = @"Operation journal is corrupted (non-dictionary entry).";
+        return NO;
+    }
+    NSDictionary *d = (NSDictionary *)item;
+    for (NSString *k in @[@"batch_id", @"op_id", @"original_path", @"destination_path", @"status"]) {
+        id v = d[k];
+        if (![v isKindOfClass:NSString.class] || [(NSString *)v length] == 0) {
+            if (errorOut) *errorOut = [NSString stringWithFormat:@"Operation journal entry missing/invalid '%@'.", k];
+            return NO;
+        }
+    }
+    NSSet *allowedStatus = [NSSet setWithArray:@[@"in_progress", @"completed", @"failed", @"undone", @"undo_in_progress"]];
+    if (![allowedStatus containsObject:d[@"status"]]) {
+        if (errorOut) *errorOut = @"Operation journal entry has unknown status.";
+        return NO;
+    }
+    id inodeVal = d[@"inode"];
+    if (![inodeVal isKindOfClass:NSNumber.class] || [(NSNumber *)inodeVal unsignedLongLongValue] == 0) {
+        if (errorOut) *errorOut = @"Operation journal entry has missing/invalid inode.";
+        return NO;
+    }
+    // Note: allow placeholder "00" ONLY if status is already failed; otherwise require 64 hex chars.
+    NSString *sha = d[@"sha256"];
+    if (!CKIsValidSHA256Hex(sha)) {
+        if (errorOut) *errorOut = @"Operation journal entry has invalid SHA-256 checksum.";
+        return NO;
+    }
+    return YES;
+}
+
+NSArray<NSDictionary *> *CKLoadOperationJournalStrict(NSURL *journalURL,
+                                                     BOOL *corruptedOut,
+                                                     NSString **errorOut) {
+    if (corruptedOut) *corruptedOut = NO;
+    if (!journalURL || !journalURL.isFileURL) {
+        if (corruptedOut) *corruptedOut = YES;
+        if (errorOut) *errorOut = @"Journal path is invalid.";
+        return nil;
+    }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:journalURL.path]) {
+        return @[];
+    }
+    struct stat st;
+    if (lstat(journalURL.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (corruptedOut) *corruptedOut = YES;
+        if (errorOut) *errorOut = @"Journal is not a regular file (possible symlink or replacement).";
+        return nil;
+    }
+    NSError *readErr = nil;
+    NSData *data = [NSData dataWithContentsOfURL:journalURL options:0 error:&readErr];
+    if (!data || readErr != nil) {
+        if (corruptedOut) *corruptedOut = YES;
+        if (errorOut) *errorOut = readErr.localizedDescription ?: @"Could not read operation journal.";
+        return nil;
+    }
+    NSError *plistErr = nil;
+    id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                       options:NSPropertyListImmutable
+                                                        format:nil
+                                                         error:&plistErr];
+    if (![obj isKindOfClass:NSArray.class] || plistErr != nil) {
+        if (corruptedOut) *corruptedOut = YES;
+        if (errorOut) *errorOut = @"Operation journal is corrupted (invalid plist array).";
+        return nil;
+    }
+    for (id item in (NSArray *)obj) {
+        if (!CKValidateJournalEntrySchema(item, errorOut)) {
+            if (corruptedOut) *corruptedOut = YES;
+            return nil;
+        }
+    }
     return (NSArray<NSDictionary *> *)obj;
+}
+
+NSArray<NSDictionary *> *CKLoadOperationJournal(NSURL *journalURL) {
+    return CKLoadOperationJournalStrict(journalURL, nil, nil) ?: @[];
 }
 
 static BOOL CKSaveOperationJournal(NSArray<NSDictionary *> *entries, NSURL *journalURL) {
@@ -119,21 +234,68 @@ static BOOL CKSaveOperationJournal(NSArray<NSDictionary *> *entries, NSURL *jour
     return YES;
 }
 
-NSUInteger CKRecoverInterruptedJournal(NSURL *journalURL) {
-    NSMutableArray<NSDictionary *> *entries = [CKLoadOperationJournal(journalURL) mutableCopy];
+static BOOL CKFileMatchesIdentityAndChecksum(NSString *path, uint64_t expectedInode, NSString *expectedSHA256) {
+    if (!path || !expectedSHA256 || expectedSHA256.length == 0 || expectedInode == 0) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return NO;
+    if ((uint64_t)st.st_ino != expectedInode) return NO;
+    NSString *nowHash = CKSHA256OfFile([NSURL fileURLWithPath:path]);
+    return nowHash != nil && [nowHash isEqual:expectedSHA256];
+}
+
+NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL *workspaceRoot) {
+    int lockFd = CKAcquireJournalLock(journalURL);
+    if (lockFd < 0) return 0;
+    BOOL corrupted = NO;
+    NSArray<NSDictionary *> *loaded = CKLoadOperationJournalStrict(journalURL, &corrupted, nil);
+    if (!loaded || corrupted) {
+        CKReleaseJournalLock(lockFd);
+        return 0;
+    }
+    NSMutableArray<NSDictionary *> *entries = [loaded mutableCopy];
     NSUInteger recovered = 0;
     for (NSUInteger i = 0; i < entries.count; i++) {
         NSMutableDictionary *e = [entries[i] mutableCopy];
-        if ([e[@"status"] isEqual:@"in_progress"]) {
+        NSString *status = e[@"status"];
+        if ([status isEqual:@"in_progress"] || [status isEqual:@"undo_in_progress"]) {
             NSString *orig = e[@"original_path"];
             NSString *dst = e[@"destination_path"];
-            BOOL origExists = orig && [[NSFileManager defaultManager] fileExistsAtPath:orig];
-            BOOL dstExists = dst && [[NSFileManager defaultManager] fileExistsAtPath:dst];
+            uint64_t expectedInode = [e[@"inode"] unsignedLongLongValue];
+            NSString *expectedHash = e[@"sha256"];
+            if (workspaceRoot) {
+                NSString *origParent = orig.stringByDeletingLastPathComponent;
+                NSString *dstParent = dst.stringByDeletingLastPathComponent;
+                CKDestinationValidation *ov = CKValidateDestinationURL([NSURL fileURLWithPath:origParent isDirectory:YES], workspaceRoot);
+                CKDestinationValidation *dv = CKValidateDestinationURL([NSURL fileURLWithPath:dstParent isDirectory:YES], workspaceRoot);
+                if (!ov.valid || !dv.valid || CKPathHasSymlinkComponent(orig) || CKPathHasSymlinkComponent(dst)) {
+                    e[@"status"] = @"failed";
+                    e[@"recovery_note"] = @"Refused recovery: path outside approved workspace or contains symlink.";
+                    entries[i] = e;
+                    recovered++;
+                    continue;
+                }
+            }
+            struct stat origStat, dstStat;
+            BOOL origExists = orig && lstat(orig.fileSystemRepresentation, &origStat) == 0;
+            BOOL dstExists = dst && lstat(dst.fileSystemRepresentation, &dstStat) == 0;
             if (dstExists && !origExists) {
-                e[@"status"] = @"completed";
+                if (CKFileMatchesIdentityAndChecksum(dst, expectedInode, expectedHash)) {
+                    e[@"status"] = @"completed";
+                    e[@"recovery_note"] = @"Verified destination inode and SHA-256 after interruption.";
+                } else {
+                    e[@"status"] = @"failed";
+                    e[@"recovery_note"] = @"Destination exists but inode or SHA-256 mismatch; manual review required.";
+                }
             } else if (origExists && !dstExists) {
-                e[@"status"] = @"failed";
-                e[@"recovery_note"] = @"Interrupted before move completed; original preserved.";
+                if (CKFileMatchesIdentityAndChecksum(orig, expectedInode, expectedHash)) {
+                    e[@"status"] = [status isEqual:@"undo_in_progress"] ? @"undone" : @"failed";
+                    e[@"recovery_note"] = [status isEqual:@"undo_in_progress"]
+                        ? @"Verified restored original identity and checksum after interruption."
+                        : @"Interrupted before move completed; original identity and checksum verified intact.";
+                } else {
+                    e[@"status"] = @"failed";
+                    e[@"recovery_note"] = @"Original exists but inode or SHA-256 mismatch; manual review required.";
+                }
             } else {
                 e[@"status"] = @"failed";
                 e[@"recovery_note"] = @"Ambiguous crash state; manual review required.";
@@ -145,7 +307,12 @@ NSUInteger CKRecoverInterruptedJournal(NSURL *journalURL) {
     if (recovered > 0) {
         (void)CKSaveOperationJournal(entries, journalURL);
     }
+    CKReleaseJournalLock(lockFd);
     return recovered;
+}
+
+NSUInteger CKRecoverInterruptedJournal(NSURL *journalURL) {
+    return CKRecoverInterruptedJournalInWorkspace(journalURL, nil);
 }
 
 static CKOperationResult *CKMakeResult(NSString *opID, BOOL ok, NSString *status, NSString *msg, NSString *finalPath) {
@@ -163,7 +330,25 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
                                                      NSURL *journalURL,
                                                      BOOL (^isCancelled)(void)) {
     NSMutableArray<CKOperationResult *> *results = [NSMutableArray array];
-    NSMutableArray<NSDictionary *> *journal = [CKLoadOperationJournal(journalURL) mutableCopy];
+    int lockFd = CKAcquireJournalLock(journalURL);
+    if (lockFd < 0) {
+        for (CKPlannedOperation *op in plan) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: operation journal lock unavailable (concurrent operation).", nil)];
+        }
+        return results;
+    }
+    BOOL corrupted = NO;
+    NSString *journalErr = nil;
+    NSArray<NSDictionary *> *loadedJournal = CKLoadOperationJournalStrict(journalURL, &corrupted, &journalErr);
+    if (!loadedJournal || corrupted) {
+        CKReleaseJournalLock(lockFd);
+        NSString *msg = [NSString stringWithFormat:@"Refused (fail-closed): %@", journalErr ?: @"operation journal corrupted."];
+        for (CKPlannedOperation *op in plan) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", msg, nil)];
+        }
+        return results;
+    }
+    NSMutableArray<NSDictionary *> *journal = [loadedJournal mutableCopy];
     NSString *batchID = [NSUUID UUID].UUIDString;
 
     for (CKPlannedOperation *op in plan) {
@@ -248,23 +433,39 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
             jEntry[@"status"] = @"failed";
             jEntry[@"errno"] = @(e);
             journal[jIndex] = jEntry;
-            (void)CKSaveOperationJournal(journal, journalURL);
+            BOOL savedFail = CKSaveOperationJournal(journal, journalURL);
             NSString *msg = (e == EEXIST)
                 ? @"Refused: destination collision detected atomically (RENAME_EXCL)."
                 : [NSString stringWithFormat:@"Move failed (errno=%d).", e];
+            if (!savedFail) {
+                [results addObject:CKMakeResult(op.opID, NO, @"failed", [msg stringByAppendingString:@" Journal update failed; stopping batch."], nil)];
+                break;
+            }
             [results addObject:CKMakeResult(op.opID, NO, @"failed", msg, nil)];
             continue;
         }
 
         jEntry[@"status"] = @"completed";
         journal[jIndex] = jEntry;
-        (void)CKSaveOperationJournal(journal, journalURL);
+        if (!CKSaveOperationJournal(journal, journalURL)) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed",
+                                            @"Move succeeded on disk but journal write failed; stopping batch for safety.",
+                                            dstPath)];
+            break;
+        }
         [results addObject:CKMakeResult(op.opID, YES, @"completed", @"Moved atomically (no overwrite).", dstPath)];
     }
+    CKReleaseJournalLock(lockFd);
     return results;
 }
 
-static CKOperationResult *CKUndoEntry(NSMutableDictionary *entry, NSURL *workspaceRoot) {
+static CKOperationResult *CKUndoEntryWithJournal(NSMutableArray<NSDictionary *> *journal,
+                                                   NSUInteger entryIndex,
+                                                   NSURL *workspaceRoot,
+                                                   NSURL *journalURL,
+                                                   BOOL *stopBatchOut) {
+    if (stopBatchOut) *stopBatchOut = NO;
+    NSMutableDictionary *entry = [journal[entryIndex] mutableCopy];
     NSString *opID = entry[@"op_id"] ?: @"";
     NSString *orig = entry[@"original_path"];
     NSString *dst = entry[@"destination_path"];
@@ -288,38 +489,81 @@ static CKOperationResult *CKUndoEntry(NSMutableDictionary *entry, NSURL *workspa
     }
     NSString *origParent = orig.stringByDeletingLastPathComponent;
     CKDestinationValidation *parentCheck = CKValidateDestinationURL([NSURL fileURLWithPath:origParent isDirectory:YES], workspaceRoot);
-    if (!parentCheck.valid) {
+    if (!parentCheck.valid || CKPathHasSymlinkComponent(orig)) {
         return CKMakeResult(opID, NO, @"failed", @"Undo refused: original parent directory invalid or outside workspace.", nil);
     }
     struct stat origStat;
     if (lstat(orig.fileSystemRepresentation, &origStat) == 0) {
         return CKMakeResult(opID, NO, @"failed", @"Undo refused: original path collision (file already exists).", nil);
     }
+    // Persist undo_in_progress BEFORE executing the atomic rename.
+    entry[@"status"] = @"undo_in_progress";
+    journal[entryIndex] = entry;
+    if (!CKSaveOperationJournal(journal, journalURL)) {
+        entry[@"status"] = @"completed";
+        journal[entryIndex] = entry;
+        if (stopBatchOut) *stopBatchOut = YES;
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: could not persist undo_in_progress to journal.", nil);
+    }
     if (renamex_np(canonDst.fileSystemRepresentation, orig.fileSystemRepresentation, RENAME_EXCL) != 0) {
-        return CKMakeResult(opID, NO, @"failed", [NSString stringWithFormat:@"Undo failed (errno=%d).", errno], nil);
+        int e = errno;
+        entry[@"status"] = @"completed";
+        journal[entryIndex] = entry;
+        if (!CKSaveOperationJournal(journal, journalURL) && stopBatchOut) {
+            *stopBatchOut = YES;
+        }
+        return CKMakeResult(opID, NO, @"failed", [NSString stringWithFormat:@"Undo failed (errno=%d).", e], nil);
     }
     entry[@"status"] = @"undone";
+    journal[entryIndex] = entry;
+    if (!CKSaveOperationJournal(journal, journalURL)) {
+        if (stopBatchOut) *stopBatchOut = YES;
+        return CKMakeResult(opID, NO, @"failed", @"Undo succeeded on disk but journal write failed; stopping batch.", orig);
+    }
     return CKMakeResult(opID, YES, @"undone", @"Undone atomically; original path restored.", orig);
 }
 
 CKOperationResult *CKUndoLastOperation(NSURL *workspaceRoot, NSURL *journalURL) {
-    NSMutableArray<NSDictionary *> *journal = [CKLoadOperationJournal(journalURL) mutableCopy];
+    int lockFd = CKAcquireJournalLock(journalURL);
+    if (lockFd < 0) {
+        return CKMakeResult(@"", NO, @"failed", @"Undo refused: operation journal lock unavailable.", nil);
+    }
+    BOOL corrupted = NO;
+    NSString *journalErr = nil;
+    NSArray<NSDictionary *> *loaded = CKLoadOperationJournalStrict(journalURL, &corrupted, &journalErr);
+    if (!loaded || corrupted) {
+        CKReleaseJournalLock(lockFd);
+        return CKMakeResult(@"", NO, @"failed",
+                            [NSString stringWithFormat:@"Undo refused (fail-closed): %@", journalErr ?: @"journal corrupted."],
+                            nil);
+    }
+    NSMutableArray<NSDictionary *> *journal = [loaded mutableCopy];
     for (NSInteger i = (NSInteger)journal.count - 1; i >= 0; i--) {
         if ([journal[(NSUInteger)i][@"status"] isEqual:@"completed"]) {
-            NSMutableDictionary *entry = [journal[(NSUInteger)i] mutableCopy];
-            CKOperationResult *res = CKUndoEntry(entry, workspaceRoot);
-            if (res.success) {
-                journal[(NSUInteger)i] = entry;
-                (void)CKSaveOperationJournal(journal, journalURL);
-            }
+            CKOperationResult *res = CKUndoEntryWithJournal(journal, (NSUInteger)i, workspaceRoot, journalURL, nil);
+            CKReleaseJournalLock(lockFd);
             return res;
         }
     }
+    CKReleaseJournalLock(lockFd);
     return CKMakeResult(@"", NO, @"failed", @"No completed operation available to undo.", nil);
 }
 
 NSArray<CKOperationResult *> *CKUndoLastBatch(NSURL *workspaceRoot, NSURL *journalURL) {
-    NSMutableArray<NSDictionary *> *journal = [CKLoadOperationJournal(journalURL) mutableCopy];
+    int lockFd = CKAcquireJournalLock(journalURL);
+    if (lockFd < 0) {
+        return @[CKMakeResult(@"", NO, @"failed", @"Undo batch refused: operation journal lock unavailable.", nil)];
+    }
+    BOOL corrupted = NO;
+    NSString *journalErr = nil;
+    NSArray<NSDictionary *> *loaded = CKLoadOperationJournalStrict(journalURL, &corrupted, &journalErr);
+    if (!loaded || corrupted) {
+        CKReleaseJournalLock(lockFd);
+        return @[CKMakeResult(@"", NO, @"failed",
+                              [NSString stringWithFormat:@"Undo batch refused (fail-closed): %@", journalErr ?: @"journal corrupted."],
+                              nil)];
+    }
+    NSMutableArray<NSDictionary *> *journal = [loaded mutableCopy];
     NSString *targetBatch = nil;
     for (NSInteger i = (NSInteger)journal.count - 1; i >= 0; i--) {
         if ([journal[(NSUInteger)i][@"status"] isEqual:@"completed"]) {
@@ -327,19 +571,20 @@ NSArray<CKOperationResult *> *CKUndoLastBatch(NSURL *workspaceRoot, NSURL *journ
             break;
         }
     }
-    if (!targetBatch) return @[];
+    if (!targetBatch) {
+        CKReleaseJournalLock(lockFd);
+        return @[];
+    }
     NSMutableArray<CKOperationResult *> *results = [NSMutableArray array];
     for (NSInteger i = (NSInteger)journal.count - 1; i >= 0; i--) {
         if ([journal[(NSUInteger)i][@"batch_id"] isEqual:targetBatch] &&
             [journal[(NSUInteger)i][@"status"] isEqual:@"completed"]) {
-            NSMutableDictionary *entry = [journal[(NSUInteger)i] mutableCopy];
-            CKOperationResult *res = CKUndoEntry(entry, workspaceRoot);
-            if (res.success) {
-                journal[(NSUInteger)i] = entry;
-            }
+            BOOL stopBatch = NO;
+            CKOperationResult *res = CKUndoEntryWithJournal(journal, (NSUInteger)i, workspaceRoot, journalURL, &stopBatch);
             [results addObject:res];
+            if (stopBatch) break;
         }
     }
-    (void)CKSaveOperationJournal(journal, journalURL);
+    CKReleaseJournalLock(lockFd);
     return results;
 }

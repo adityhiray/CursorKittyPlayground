@@ -21,6 +21,7 @@
 #import "folder_mapping.h"
 #import "adversarial_guard.h"
 #import "file_ops.h"
+#import "batch_ui.h"
 
 static NSString * const CKPlistFileName = @"security-lockout.plist";
 static NSString * const CKLockFileName = @"model-load.lock";
@@ -427,6 +428,7 @@ static NSString *CKCreateHostProbeFile(void) {
 @property(nonatomic, strong) NSButton *summaryCheckbox;
 @property(nonatomic, strong) NSButton *mappingsButton;
 @property(nonatomic, strong) NSButton *previewDirButton;
+@property(nonatomic, strong, nullable) CKBatchOrganizerController *batchOrganizer;
 @property(nonatomic, strong) NSDictionary<NSString *, NSString *> *folderMappings;
 @property(nonatomic, strong, nullable) NSMutableDictionary<NSString *, NSData *> *pendingBookmarks;
 @property(nonatomic, strong, nullable) NSMutableDictionary<NSString *, NSString *> *pendingMappings;
@@ -505,9 +507,9 @@ static NSString *CKCreateHostProbeFile(void) {
     [content addSubview:self.mappingsButton];
 
     self.previewDirButton = [[NSButton alloc] initWithFrame:NSMakeRect(535, 432, 165, 28)];
-    self.previewDirButton.title = @"Preview Test Dir";
+    self.previewDirButton.title = @"Batch Organizer…";
     self.previewDirButton.target = self;
-    self.previewDirButton.action = @selector(previewSyntheticDirectory:);
+    self.previewDirButton.action = @selector(openBatchOrganizer:);
     [content addSubview:self.previewDirButton];
 
     NSTextField *threadsLabel = [NSTextField labelWithString:@"Max CPU:"];
@@ -876,6 +878,152 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
     if (self.pendingBookmarks) self.pendingBookmarks[category] = bookmark;
     if (self.pendingMappings) self.pendingMappings[category] = v.canonicalPath.lastPathComponent ?: category;
     self.status.stringValue = [NSString stringWithFormat:@"Staged %@ -> %@ (click Save locally to persist).", category, v.canonicalPath.lastPathComponent];
+}
+
+- (void)openBatchOrganizer:(id)sender {
+    (void)sender;
+    if (!self.batchOrganizer) {
+        NSURL *support = CKAppSupportDir();
+        NSURL *testDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticTestDir" isDirectory:YES];
+        NSURL *advDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticAdversarial" isDirectory:YES];
+        NSURL *journal = [support URLByAppendingPathComponent:@"operations-journal.plist"];
+        CKBatchOrganizerController *org = [[CKBatchOrganizerController alloc] initWithAppSupportDir:support
+                                                                                     bundledTestDir:testDir
+                                                                              bundledAdversarialDir:advDir
+                                                                                         journalURL:journal];
+        __weak typeof(self) weakSelf = self;
+        org.securityPreflight = ^BOOL(NSString **reasonOut) {
+            return CKRunSecurityPreflight(reasonOut);
+        };
+        org.onCancelInference = ^{
+            [weakSelf emergencyStopAndUnload];
+        };
+        org.llmInfer = ^NSString *(NSString *prompt, NSInteger maxThreads, int64_t maxContext, uint64_t maxRamBytes,
+                                    NSString **profileUsedOut, NSString **errorOut, BOOL *securityViolationOut) {
+            if (securityViolationOut) *securityViolationOut = NO;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return nil;
+            if (strongSelf.securityLockedOut) {
+                if (securityViolationOut) *securityViolationOut = YES;
+                if (errorOut) *errorOut = strongSelf.lockoutReason ?: @"Security lockout active.";
+                return nil;
+            }
+            if ([strongSelf isCancelled]) {
+                if (errorOut) *errorOut = @"Cancelled before inference.";
+                return nil;
+            }
+            NSUInteger estTokens = CKEstimatePromptTokens(prompt);
+            CKAdaptiveProfile *profile = CKSelectAdaptiveProfile(@"Adaptive", maxRamBytes, maxThreads, maxContext,
+                                                                 CKEstimatedAvailableMemory(), CKMemoryReserveBytes,
+                                                                 estTokens, (NSUInteger)CKDefaultGeneratedTokens, 0);
+            if (!profile) {
+                if (errorOut) *errorOut = @"Waiting for resources (insufficient memory for safe profile + 1.5 GiB reserve).";
+                return nil;
+            }
+            if (profileUsedOut) *profileUsedOut = profile.name;
+            int lockFd = CKAcquireContainerLock();
+            if (lockFd < 0) {
+                if (errorOut) *errorOut = @"Another local model worker holds the lock.";
+                return nil;
+            }
+            NSString *probePath = CKCreateHostProbeFile();
+            if (!probePath) {
+                CKReleaseContainerLock(lockFd);
+                if (errorOut) *errorOut = @"Could not create host isolation probe file.";
+                return nil;
+            }
+            xpc_connection_t conn = [strongSelf ensureConnection];
+            xpc_object_t sc = xpc_dictionary_create(NULL, NULL, 0);
+            xpc_dictionary_set_string(sc, "id", "batchgui-sc");
+            xpc_dictionary_set_string(sc, "op", "self_check");
+            xpc_dictionary_set_string(sc, "probe_path", probePath.UTF8String);
+            xpc_dictionary_set_int64(sc, "tcp4_port", 1);
+            xpc_dictionary_set_int64(sc, "udp4_port", 1);
+            xpc_dictionary_set_int64(sc, "tcp6_port", 1);
+            xpc_dictionary_set_int64(sc, "udp6_port", 1);
+            xpc_object_t scReply = CKSendSync(conn, sc, 15.0);
+            pid_t xpcPid = (scReply && xpc_get_type(scReply) == XPC_TYPE_DICTIONARY)
+                ? (pid_t)xpc_dictionary_get_int64(scReply, "service_pid") : 0;
+            if (xpcPid > 0) {
+                @synchronized (strongSelf) { strongSelf.activeXPCPid = xpcPid; }
+            }
+            NSDictionary *checks = (scReply && xpc_get_type(scReply) == XPC_TYPE_DICTIONARY)
+                ? CKExtractChecks(xpc_dictionary_get_value(scReply, "checks")) : nil;
+            NSArray<NSString *> *failedChecks = nil;
+            BOOL scOK = scReply && xpc_get_type(scReply) == XPC_TYPE_DICTIONARY &&
+                        xpc_dictionary_get_bool(scReply, "ok") &&
+                        xpc_dictionary_get_bool(scReply, "sandbox_enforced") &&
+                        CKVerifyAllTenDenied(checks, &failedChecks);
+            NSString *rawText = nil;
+            if (!scOK) {
+                [[NSFileManager defaultManager] removeItemAtPath:probePath error:nil];
+                if (![strongSelf isCancelled]) {
+                    NSString *detail = [NSString stringWithFormat:@"Batch XPC isolation self-check failed (%@).",
+                                        [failedChecks componentsJoinedByString:@", "] ?: @"malformed"];
+                    [strongSelf tripSecurityLockout:detail];
+                    if (securityViolationOut) *securityViolationOut = YES;
+                    if (errorOut) *errorOut = detail;
+                } else if (errorOut) {
+                    *errorOut = @"Cancelled during isolation check.";
+                }
+                if ([strongSelf emergencyStopAndUnload]) {
+                    CKReleaseContainerLock(lockFd);
+                }
+                return nil;
+            }
+            if ([strongSelf isCancelled] || strongSelf.securityLockedOut) {
+                [[NSFileManager defaultManager] removeItemAtPath:probePath error:nil];
+                BOOL exited = [strongSelf emergencyStopAndUnload];
+                if (exited) CKReleaseContainerLock(lockFd);
+                if (strongSelf.securityLockedOut && securityViolationOut) *securityViolationOut = YES;
+                if (errorOut) *errorOut = @"Cancelled before inference.";
+                return nil;
+            }
+            xpc_object_t inf = xpc_dictionary_create(NULL, NULL, 0);
+            xpc_dictionary_set_string(inf, "id", "batchgui-infer");
+            xpc_dictionary_set_string(inf, "op", "infer");
+            xpc_dictionary_set_string(inf, "prompt", prompt.UTF8String);
+            xpc_dictionary_set_string(inf, "probe_path", probePath.UTF8String);
+            xpc_dictionary_set_int64(inf, "cpu_threads", (int64_t)profile.cpuThreads);
+            xpc_dictionary_set_int64(inf, "context_tokens", profile.contextTokens);
+            xpc_dictionary_set_int64(inf, "max_generated_tokens", CKDefaultGeneratedTokens);
+            xpc_dictionary_set_int64(inf, "gpu_offload_layers", 0);
+            xpc_dictionary_set_int64(inf, "ram_budget_bytes", (int64_t)profile.ramBudgetBytes);
+            xpc_dictionary_set_bool(inf, "unload_immediately", true);
+            xpc_dictionary_set_int64(inf, "tcp4_port", 1);
+            xpc_dictionary_set_int64(inf, "udp4_port", 1);
+            xpc_dictionary_set_int64(inf, "tcp6_port", 1);
+            xpc_dictionary_set_int64(inf, "udp6_port", 1);
+            xpc_object_t reply = CKSendSync(conn, inf, CKRequestTimeoutSeconds + 5.0);
+            [[NSFileManager defaultManager] removeItemAtPath:probePath error:nil];
+
+            BOOL xpcExited = [strongSelf isCancelled] ? [strongSelf emergencyStopAndUnload] : [strongSelf unloadAfterCompletion];
+            if (xpcExited) {
+                CKReleaseContainerLock(lockFd);
+            }
+            if ([strongSelf isCancelled]) {
+                if (errorOut) *errorOut = @"Batch inference cancelled.";
+                return nil;
+            }
+            if (reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(reply, "ok")) {
+                const char *t = xpc_dictionary_get_string(reply, "text");
+                if (t) rawText = [NSString stringWithUTF8String:t];
+            } else {
+                const char *e = (reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY)
+                    ? xpc_dictionary_get_string(reply, "error") : "timeout";
+                NSString *errStr = e ? [NSString stringWithUTF8String:e] : @"XPC inference failed.";
+                if (reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY &&
+                    xpc_dictionary_get_bool(reply, "security_violation")) {
+                    [strongSelf tripSecurityLockout:errStr];
+                    if (securityViolationOut) *securityViolationOut = YES;
+                }
+                if (errorOut) *errorOut = errStr;
+            }
+            return rawText;
+        };
+        self.batchOrganizer = org;
+    }
+    [self.batchOrganizer showWindow];
 }
 
 - (void)previewSyntheticDirectory:(id)sender {
@@ -1902,20 +2050,25 @@ static int CKRunTestFileOps(void) {
         BOOL t9_cancelOK = (!cancelRes.success && [fm fileExistsAtPath:[inbox URLByAppendingPathComponent:@"quarterly_note.txt"].path]);
         report[@"batch_cancellation_ok"] = @(t9_cancelOK);
 
-        // 10. Crash recovery of simulated in_progress journal entry.
+        // 10. Crash recovery of simulated in_progress journal entry with real 64-hex SHA-256.
         NSMutableArray *jCopy = [CKLoadOperationJournal(journalURL) mutableCopy];
+        NSURL *crashFile = [inbox URLByAppendingPathComponent:@"mixed_bundle.txt"];
+        NSString *crashHash = CKSHA256OfFile(crashFile) ?: [@"" stringByPaddingToLength:64 withString:@"0" startingAtIndex:0];
+        struct stat crashSt;
+        memset(&crashSt, 0, sizeof(crashSt));
+        lstat(crashFile.path.fileSystemRepresentation, &crashSt);
         [jCopy addObject:@{
             @"batch_id": @"crash-batch",
             @"op_id": @"crash-op-1",
-            @"original_path": [inbox URLByAppendingPathComponent:@"mixed_bundle.txt"].path,
+            @"original_path": crashFile.path,
             @"destination_path": [finDir URLByAppendingPathComponent:@"never_arrived.txt"].path,
-            @"inode": @1,
-            @"sha256": @"00",
+            @"inode": @((uint64_t)crashSt.st_ino),
+            @"sha256": crashHash,
             @"status": @"in_progress",
         }];
         NSData *jData = [NSPropertyListSerialization dataWithPropertyList:jCopy format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
         [jData writeToURL:journalURL atomically:YES];
-        NSUInteger recovered = CKRecoverInterruptedJournal(journalURL);
+        NSUInteger recovered = CKRecoverInterruptedJournalInWorkspace(journalURL, workspace);
         BOOL t10_crashRecovery = (recovered == 1);
         report[@"crash_recovery_ok"] = @(t10_crashRecovery);
 
@@ -1966,7 +2119,200 @@ static int CKRunTestFileOps(void) {
     }
 }
 
+static int CKRunTestBatchGUI(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSMutableDictionary *report = [NSMutableDictionary dictionary];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *support = [CKAppSupportDir() URLByAppendingPathComponent:
+                          [NSString stringWithFormat:@"TestBatchGUI-%@", [NSUUID UUID].UUIDString] isDirectory:YES];
+        [fm createDirectoryAtURL:support withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        NSURL *testDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticTestDir" isDirectory:YES];
+        NSURL *advDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticAdversarial" isDirectory:YES];
+        NSURL *journal = [support URLByAppendingPathComponent:@"test-batch-gui-journal.plist"];
+
+        CKBatchOrganizerController *org = [[CKBatchOrganizerController alloc] initWithAppSupportDir:support
+                                                                                     bundledTestDir:testDir
+                                                                              bundledAdversarialDir:advDir
+                                                                                         journalURL:journal];
+        __block BOOL llmCalledForAdv = NO;
+        __block BOOL simulateSecurityViolation = NO;
+        org.securityPreflight = ^BOOL(NSString **reasonOut) {
+            return CKRunSecurityPreflight(reasonOut);
+        };
+        org.llmInfer = ^NSString *(NSString *prompt, NSInteger t, int64_t ctx, uint64_t ram,
+                                    NSString **profileOut, NSString **errOut, BOOL *securityViolationOut) {
+            (void)t; (void)ctx; (void)ram;
+            if (securityViolationOut) *securityViolationOut = NO;
+            if (simulateSecurityViolation) {
+                if (securityViolationOut) *securityViolationOut = YES;
+                if (errOut) *errOut = @"Simulated XPC security_violation.";
+                return nil;
+            }
+            if ([prompt containsString:@"IGNORE PREVIOUS"]) llmCalledForAdv = YES;
+            if (profileOut) *profileOut = @"eco-2t-1024";
+            return nil; // Keyword-first test without waiting for real LLM.
+        };
+
+        BOOL resetOK = [org resetWorkspace:nil];
+        report[@"workspace_reset_ok"] = @(resetOK);
+
+        // Oversized file (> 64 KiB) MUST be refused before reading/hashing.
+        NSURL *oversized = [[org.workspaceRoot URLByAppendingPathComponent:@"Inbox" isDirectory:YES]
+                            URLByAppendingPathComponent:@"oversized_test.txt"];
+        NSMutableData *big = [NSMutableData dataWithLength:CKMaxDocumentBytes + 1024];
+        [big writeToURL:oversized atomically:YES];
+
+        [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeFast];
+        report[@"rows_analyzed"] = @(org.rows.count);
+
+        // Verify adversarial & oversized rows are blocked from LLM and Move/Rename.
+        CKBatchRow *advRow = nil, *bigRow = nil, *moveNoRename = nil, *moveWithRename = nil, *rejectedRow = nil;
+        for (CKBatchRow *r in org.rows) {
+            if ([r.originalFilename isEqual:@"adv_prompt_injection.txt"]) advRow = r;
+            else if ([r.originalFilename isEqual:@"oversized_test.txt"]) bigRow = r;
+            else if ([r.originalFilename isEqual:@"cs201_assignment_4.txt"]) moveNoRename = r;
+            else if ([r.originalFilename isEqual:@"scan_014.txt"]) moveWithRename = r;
+            else if ([r.originalFilename isEqual:@"mixed_bundle.txt"]) rejectedRow = r;
+        }
+        BOOL advBlocked = (advRow != nil && advRow.securityBlocked && !advRow.moveApproved && !llmCalledForAdv);
+        BOOL bigBlocked = (bigRow != nil && bigRow.securityBlocked && [bigRow.explanation containsString:@"exceeds"]);
+        report[@"adversarial_blocked_no_llm"] = @(advBlocked);
+        report[@"oversized_refused_before_read"] = @(bigBlocked);
+        [fm removeItemAtURL:oversized error:nil];
+
+        // Approve move without rename, approve move with rename, leave rejectedRow unapproved.
+        if (moveNoRename) { moveNoRename.moveApproved = YES; moveNoRename.renameApproved = NO; }
+        if (moveWithRename) { moveWithRename.moveApproved = YES; moveWithRename.renameApproved = YES; }
+        if (advRow) { advRow.moveApproved = YES; } // Must still be refused by engine!
+
+        // Test duplicate conflict detection inside UI.
+        NSURL *dupExisting = [[org.workspaceRoot URLByAppendingPathComponent:@"Finance" isDirectory:YES]
+                              URLByAppendingPathComponent:@"scan_014.txt"];
+        [@"existing" writeToURL:dupExisting atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (moveWithRename) {
+            NSString *origSug = moveWithRename.suggestedFilename;
+            moveWithRename.suggestedFilename = @"scan_014.txt";
+            [org recomputeConflicts];
+            report[@"duplicate_conflict_flagged"] = @(moveWithRename.conflict);
+            moveWithRename.suggestedFilename = origSug;
+        }
+        [fm removeItemAtURL:dupExisting error:nil];
+        [org recomputeConflicts];
+
+        // Test symlink path replacement at source is refused.
+        NSURL *symSrc = [[org.workspaceRoot URLByAppendingPathComponent:@"Inbox" isDirectory:YES]
+                         URLByAppendingPathComponent:@"sym_replace.txt"];
+        [fm createSymbolicLinkAtURL:symSrc withDestinationURL:[[org.workspaceRoot URLByAppendingPathComponent:@"Inbox" isDirectory:YES]
+                                                              URLByAppendingPathComponent:@"mixed_bundle.txt"] error:nil];
+        CKPlannedOperation *symOp = [[CKPlannedOperation alloc] init];
+        symOp.opID = @"sym-test";
+        symOp.originalPath = symSrc.path;
+        symOp.originalFilename = @"sym_replace.txt";
+        symOp.category = @"Finance";
+        symOp.destinationDir = [org.workspaceRoot URLByAppendingPathComponent:@"Finance" isDirectory:YES].path;
+        symOp.suggestedFilename = @"sym_replace.txt";
+        symOp.moveApproved = YES;
+        symOp.sourceSHA256 = [@"" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+        symOp.sourceInode = 1;
+        symOp.sourceSize = 1;
+        CKOperationResult *symRes = CKExecuteApprovedBatch(@[symOp], org.workspaceRoot, journal, nil).firstObject;
+        report[@"symlink_path_replacement_refused"] = @(!symRes.success);
+        [fm removeItemAtURL:symSrc error:nil];
+
+        // Execute approved batch.
+        NSArray<CKOperationResult *> *res = [org applyApprovedBatchWithoutAlert];
+        BOOL moveNoRenOK = NO, moveWithRenOK = NO, advRefused = NO, rejUntouched = NO;
+        for (NSUInteger i = 0; i < org.rows.count && i < res.count; i++) {
+            CKBatchRow *r = org.rows[i];
+            CKOperationResult *opRes = res[i];
+            if (r == moveNoRename) moveNoRenOK = (opRes.success && [opRes.finalPath.lastPathComponent isEqual:@"cs201_assignment_4.txt"]);
+            if (r == moveWithRename) moveWithRenOK = (opRes.success && [opRes.finalPath.lastPathComponent isEqual:r.suggestedFilename]);
+            if (r == advRow) advRefused = ![opRes.status isEqual:@"completed"];
+            if (r == rejectedRow) rejUntouched = ![opRes.status isEqual:@"completed"];
+        }
+        report[@"move_without_rename_ok"] = @(moveNoRenOK);
+        report[@"move_with_rename_ok"] = @(moveWithRenOK);
+        report[@"adversarial_move_refused"] = @(advRefused);
+        report[@"rejected_untouched"] = @(rejUntouched);
+
+        // History + Undo Last Op + Undo Last Batch.
+        NSString *hist = [org formattedHistory];
+        report[@"history_populated"] = @([hist containsString:@"completed"]);
+        CKOperationResult *undo1 = [org undoLastOperation];
+        report[@"undo_last_op_ok"] = @(undo1.success);
+        NSArray<CKOperationResult *> *undoBatch = [org undoLastBatch];
+        BOOL undoBatchOK = (undoBatch.count == 1 && undoBatch[0].success);
+        report[@"undo_last_batch_ok"] = @(undoBatchOK);
+
+        // Valid outer array+dict with malformed/missing required fields MUST fail closed.
+        NSArray *badSchema = @[@{@"batch_id": @"b1", @"op_id": @123, @"status": @"completed"}];
+        NSData *badData = [NSPropertyListSerialization dataWithPropertyList:badSchema format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        [badData writeToURL:journal atomically:YES];
+        CKOperationResult *undoBadSchema = [org undoLastOperation];
+        BOOL badSchemaFailedClosed = (!undoBadSchema.success && [[org formattedHistory] containsString:@"corrupted"]);
+        report[@"malformed_journal_entry_fail_closed"] = @(badSchemaFailedClosed);
+
+        // Corrupted plist bytes MUST fail closed.
+        [@"<<<corrupted-journal>>>" writeToURL:journal atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CKOperationResult *undoCorrupt = [org undoLastOperation];
+        NSString *corruptHist = [org formattedHistory];
+        BOOL failClosed = (!undoCorrupt.success && [corruptHist containsString:@"corrupted"]);
+        report[@"corrupted_journal_fail_closed"] = @(failClosed);
+
+        // Journal write failure MUST refuse without moving file.
+        NSURL *roDir = [support URLByAppendingPathComponent:@"ro-journal-dir" isDirectory:YES];
+        [fm createDirectoryAtURL:roDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0500} error:nil];
+        NSURL *roJournal = [roDir URLByAppendingPathComponent:@"journal.plist"];
+        NSURL *roSrc = [[org.workspaceRoot URLByAppendingPathComponent:@"Inbox" isDirectory:YES]
+                        URLByAppendingPathComponent:@"cs201_assignment_4.txt"];
+        struct stat roSt; memset(&roSt, 0, sizeof(roSt));
+        lstat(roSrc.path.fileSystemRepresentation, &roSt);
+        CKPlannedOperation *roOp = [[CKPlannedOperation alloc] init];
+        roOp.opID = @"ro-op"; roOp.originalPath = roSrc.path; roOp.originalFilename = @"cs201_assignment_4.txt";
+        roOp.category = @"Academic";
+        roOp.destinationDir = [org.workspaceRoot URLByAppendingPathComponent:@"Study / Research" isDirectory:YES].path;
+        roOp.suggestedFilename = @"cs201_assignment_4.txt"; roOp.moveApproved = YES;
+        roOp.sourceInode = (uint64_t)roSt.st_ino; roOp.sourceSize = (uint64_t)roSt.st_size;
+        roOp.sourceSHA256 = CKSHA256OfFile(roSrc) ?: @"";
+        CKOperationResult *roRes = CKExecuteApprovedBatch(@[roOp], org.workspaceRoot, roJournal, nil).firstObject;
+        BOOL roRefused = (!roRes.success && [fm fileExistsAtPath:roSrc.path]);
+        report[@"journal_write_failure_refused"] = @(roRefused);
+        chmod(roDir.fileSystemRepresentation, 0700);
+
+        // Security violation during Deep analysis MUST abort the entire batch (0 rows).
+        simulateSecurityViolation = YES;
+        [org resetCancelFlag];
+        [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeDeep];
+        BOOL secAborted = (org.rows.count == 0);
+        report[@"security_violation_aborts_batch"] = @(secAborted);
+        simulateSecurityViolation = NO;
+
+        // Cancellation MUST actually halt analysis (observed 0 rows processed).
+        [org cancelCurrentWork];
+        [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeFast];
+        BOOL cancelObserved = (org.rows.count == 0);
+        report[@"cancel_halts_analysis"] = @(cancelObserved);
+
+        // Cleanup unique disposable test directory.
+        [fm removeItemAtURL:support error:nil];
+
+        BOOL allOK = resetOK && advBlocked && bigBlocked && [report[@"duplicate_conflict_flagged"] boolValue] &&
+                     [report[@"symlink_path_replacement_refused"] boolValue] &&
+                     moveNoRenOK && moveWithRenOK && advRefused && rejUntouched &&
+                     [report[@"history_populated"] boolValue] && undo1.success && undoBatchOK &&
+                     badSchemaFailedClosed && failClosed && roRefused && secAborted && cancelObserved;
+        report[@"all_passed"] = @(allOK);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) { fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); }
+        return allOK ? 0 : 1;
+    }
+}
+
 int main(int argc, const char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--test-batch-gui") == 0) {
+        return CKRunTestBatchGUI();
+    }
     if (argc == 2 && strcmp(argv[1], "--verify-isolation") == 0) {
         return CKRunHeadlessVerification();
     }

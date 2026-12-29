@@ -28,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 NSString * _Nullable CKSHA256OfFile(NSURL *fileURL);
+NSString * _Nullable CKSHA256OfData(NSData *data);
 NSURL * _Nullable CKResetDisposableSyntheticWorkspace(NSURL *appSupportDir, NSURL *bundledTestDir, NSString * _Nullable * _Nullable errorOut);
 
 // Executes ONLY explicitly approved operations strictly inside workspaceRoot.
@@ -38,7 +39,11 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
                                                      BOOL (^ _Nullable isCancelled)(void));
 
 NSArray<NSDictionary *> *CKLoadOperationJournal(NSURL *journalURL);
+NSArray<NSDictionary *> * _Nullable CKLoadOperationJournalStrict(NSURL *journalURL,
+                                                                 BOOL * _Nullable corruptedOut,
+                                                                 NSString * _Nullable * _Nullable errorOut);
 NSUInteger CKRecoverInterruptedJournal(NSURL *journalURL);
+NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL * _Nullable workspaceRoot);
 CKOperationResult *CKUndoLastOperation(NSURL *workspaceRoot, NSURL *journalURL);
 NSArray<CKOperationResult *> *CKUndoLastBatch(NSURL *workspaceRoot, NSURL *journalURL);
 

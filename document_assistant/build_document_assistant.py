@@ -116,6 +116,7 @@ def build():
         SOURCE / "folder_mapping.m",
         SOURCE / "adversarial_guard.m",
         SOURCE / "file_ops.m",
+        SOURCE / "batch_ui.m",
         "-o", app_macos / "CursorKittyDocumentAssistant",
     ])
     shutil.copytree(SOURCE / "SyntheticDocuments", app_resources / "SyntheticDocuments")
