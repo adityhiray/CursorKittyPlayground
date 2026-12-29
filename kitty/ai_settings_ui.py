@@ -29,7 +29,7 @@ def show_settings(controller, sampler=None, app_delegate=None):
     config = controller.config
     alert = A.NSAlert.alloc().init()
     alert.setMessageText_("Local AI Settings")
-    alert.setInformativeText_(f"{config.model}: {controller.model_status}. "
+    alert.setInformativeText_(f"{config.preset} / {config.model}: {controller.model_status}. "
                               f"Estimated allocation: {estimate_model_allocation_gb(config):.2f} GB. "
                               "RAM budget is monitored; it is not a guaranteed hard memory limit.")
     view = A.NSView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 500, 500))
@@ -183,9 +183,14 @@ def show_resources(controller, sampler=None):
         cfg = controller.config
         allocation = estimate_model_allocation_gb(cfg)
         process = snap["worker"] if snap else None
-        text = [f"State: {controller.state.value}", f"Model: {cfg.model}",
+        active_profile = getattr(controller, "active_profile_name", None) or "none (idle)"
+        text = [f"State: {controller.state.value}",
+                f"Operating mode: {getattr(controller, 'effective_mode', cfg.preset)}",
+                f"Model: {cfg.model} (CPU-only adaptive)",
+                f"Active profile: {active_profile}",
                 f"Model status: {controller.model_status}",
-                f"Monitored RAM budget: {cfg.ram_budget_gb:.1f} GB",
+                f"Max RAM budget: {cfg.ram_budget_gb:.1f} GB (1.5 GB system reserve)",
+                f"Max CPU threads: {cfg.cpu_threads} | Max context: {cfg.context_tokens}",
                 f"Estimated model allocation: {allocation:.2f} GB"]
         if process:
             text.extend((f"Worker PID/status: {worker.pid} / {process.get('status')}",

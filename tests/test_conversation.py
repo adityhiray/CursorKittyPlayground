@@ -100,7 +100,7 @@ class ConversationTests(unittest.TestCase):
         ui_source = (root / "kitty" / "conversation_ui.py").read_text(encoding="utf-8")
         self.assertIn("if ai_controller is not None and ai_controller.config.enabled", assistant_source)
         self.assertIn("talk(self, AI_CONTROLLER)", app_source)
-        self.assertIn("infer_synthetic_async", ui_source)
+        self.assertIn("infer_synthetic_adaptive_async", ui_source)
         self.assertIn("Clear Conversation", ui_source)
         self.assertIn("cancel_active_request", ui_source)
         self.assertIn("validate_action", ui_source)

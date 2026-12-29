@@ -13,3 +13,5 @@ backups/
 *.v1
 kitty/behemot-cat.zip
 worker/build/
+
+/document_assistant/build/

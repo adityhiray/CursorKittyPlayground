@@ -611,6 +611,10 @@ class SandboxedWorkerClient:
                     env={"PATH": "/usr/bin:/bin"},
                     close_fds=True,
                 )
+                try:
+                    os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+                except (AttributeError, OSError):
+                    pass
                 proc._kitty_started_at = time.monotonic()
                 with self._publication_lock:
                     cancelled = generation != self._cancel_generation or self._emergency.is_set()

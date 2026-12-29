@@ -49,6 +49,24 @@ CKClassificationResult *CKCombineClassification(NSString *originalFilename,
                                                 CKSignalAnalysis *signals,
                                                 NSString * _Nullable llmRaw);
 
+@interface CKAdaptiveProfile : NSObject
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic) NSInteger cpuThreads;
+@property(nonatomic) int64_t contextTokens;
+@property(nonatomic) uint64_t ramBudgetBytes;
+@end
+
+NSUInteger CKEstimatePromptTokens(NSString *prompt);
+CKAdaptiveProfile * _Nullable CKSelectAdaptiveProfile(NSString *mode,
+                                                      uint64_t maxRamBudgetBytes,
+                                                      NSInteger maxCPUThreads,
+                                                      int64_t maxContextTokens,
+                                                      uint64_t systemAvailableBytes,
+                                                      uint64_t systemReserveBytes,
+                                                      NSUInteger promptTokens,
+                                                      NSUInteger maxGeneratedTokens,
+                                                      int64_t minContextTokens);
+
 NS_ASSUME_NONNULL_END
 
 #endif

@@ -8,9 +8,10 @@ import math
 
 
 PRESETS = {
-    "Eco": {"model": "qwen3-1.7b", "ram_budget_gb": 2.5, "cpu_threads": 2, "context_tokens": 2048, "idle_unload_seconds": 0, "gpu_acceleration": True, "gpu_offload_layers": -1},
-    "Balanced": {"model": "qwen3-4b-instruct-2507", "ram_budget_gb": 5.0, "cpu_threads": 4, "context_tokens": 4096, "idle_unload_seconds": 120, "gpu_acceleration": True, "gpu_offload_layers": -1},
-    "Performance": {"model": "qwen3-4b-instruct-2507", "ram_budget_gb": 6.0, "cpu_threads": 8, "context_tokens": 8192, "idle_unload_seconds": 600, "gpu_acceleration": True, "gpu_offload_layers": -1},
+    "Adaptive": {"model": "qwen3-1.7b", "ram_budget_gb": 3.0, "cpu_threads": 2, "context_tokens": 4096, "idle_unload_seconds": 0, "gpu_acceleration": False, "gpu_offload_layers": 0},
+    "Eco": {"model": "qwen3-1.7b", "ram_budget_gb": 2.5, "cpu_threads": 1, "context_tokens": 1024, "idle_unload_seconds": 0, "gpu_acceleration": False, "gpu_offload_layers": 0},
+    "Balanced": {"model": "qwen3-1.7b", "ram_budget_gb": 2.5, "cpu_threads": 2, "context_tokens": 2048, "idle_unload_seconds": 0, "gpu_acceleration": False, "gpu_offload_layers": 0},
+    "Performance": {"model": "qwen3-1.7b", "ram_budget_gb": 3.0, "cpu_threads": 4, "context_tokens": 4096, "idle_unload_seconds": 0, "gpu_acceleration": False, "gpu_offload_layers": 0},
 }
 MODELS = frozenset(("qwen3-1.7b", "qwen3-4b-instruct-2507"))
 GPU_CPU_ONLY = (False, 0)
@@ -38,16 +39,16 @@ def default_config_path():
 class AIResourceConfig:
     enabled: bool = False
     security_lockout: bool = False
-    preset: str = "Balanced"
-    model: str = "qwen3-4b-instruct-2507"
-    ram_budget_gb: float = 5.0
-    cpu_threads: int = 4
-    gpu_acceleration: bool = True
-    gpu_offload_layers: int = -1
+    preset: str = "Adaptive"
+    model: str = "qwen3-1.7b"
+    ram_budget_gb: float = 3.0
+    cpu_threads: int = 2
+    gpu_acceleration: bool = False
+    gpu_offload_layers: int = 0
     context_tokens: int = 4096
     max_generated_tokens: int = 512
     request_timeout_seconds: float = 15.0
-    idle_unload_seconds: float = 120.0
+    idle_unload_seconds: float = 0.0
     restrict_low_power_mode: bool = True
     restrict_system_memory_pressure: bool = True
 

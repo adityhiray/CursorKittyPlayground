@@ -17,6 +17,7 @@
 #import <signal.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/resource.h>
 #import <sys/select.h>
 #import <sys/socket.h>
 #import <unistd.h>
@@ -716,6 +717,8 @@ int main(int argc, const char *argv[]) {
     (void)argc;
     (void)argv;
     signal(SIGPIPE, SIG_IGN);
+    // Run background AI inference at polite low scheduling priority when permitted.
+    (void)setpriority(PRIO_PROCESS, 0, 10);
     gControlQueue = dispatch_queue_create("local.cursorkitty.xpc.control", DISPATCH_QUEUE_SERIAL);
     gWorkerQueue = dispatch_queue_create("local.cursorkitty.xpc.worker", DISPATCH_QUEUE_SERIAL);
     gIdleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gControlQueue);

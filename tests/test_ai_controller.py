@@ -85,18 +85,23 @@ class AIConfigTests(unittest.TestCase):
             AIResourceConfig.full_metal().validate_hardware(metal_available=False)
         with self.assertRaises(ValueError):
             AIResourceConfig.partial_metal(40).validate_hardware(metal_available=True)
-        self.assertTrue(AIResourceConfig.from_preset("Eco").gpu_acceleration)
+        self.assertFalse(AIResourceConfig.from_preset("Eco").gpu_acceleration)
 
     def test_operating_presets(self):
+        adaptive = AIResourceConfig.from_preset("Adaptive")
         eco = AIResourceConfig.from_preset("Eco")
         balanced = AIResourceConfig.from_preset("Balanced")
         performance = AIResourceConfig.from_preset("Performance")
-        self.assertEqual((eco.model, eco.ram_budget_gb, eco.cpu_threads, eco.context_tokens, eco.idle_unload_seconds),
-                         ("qwen3-1.7b", 2.5, 2, 2048, 0))
-        self.assertEqual((balanced.model, balanced.ram_budget_gb, balanced.cpu_threads, balanced.context_tokens, balanced.idle_unload_seconds),
-                         ("qwen3-4b-instruct-2507", 5.0, 4, 4096, 120))
-        self.assertEqual((performance.model, performance.ram_budget_gb, performance.cpu_threads, performance.context_tokens, performance.idle_unload_seconds),
-                         ("qwen3-4b-instruct-2507", 6.0, 8, 8192, 600))
+        self.assertEqual(AIResourceConfig().preset, "Adaptive")
+        self.assertEqual(AIResourceConfig().cpu_threads, 2)
+        self.assertEqual((adaptive.model, adaptive.ram_budget_gb, adaptive.cpu_threads, adaptive.context_tokens, adaptive.idle_unload_seconds, adaptive.gpu_acceleration, adaptive.gpu_offload_layers),
+                         ("qwen3-1.7b", 3.0, 2, 4096, 0, False, 0))
+        self.assertEqual((eco.model, eco.ram_budget_gb, eco.cpu_threads, eco.context_tokens, eco.idle_unload_seconds, eco.gpu_acceleration, eco.gpu_offload_layers),
+                         ("qwen3-1.7b", 2.5, 1, 1024, 0, False, 0))
+        self.assertEqual((balanced.model, balanced.ram_budget_gb, balanced.cpu_threads, balanced.context_tokens, balanced.idle_unload_seconds, balanced.gpu_acceleration, balanced.gpu_offload_layers),
+                         ("qwen3-1.7b", 2.5, 2, 2048, 0, False, 0))
+        self.assertEqual((performance.model, performance.ram_budget_gb, performance.cpu_threads, performance.context_tokens, performance.idle_unload_seconds, performance.gpu_acceleration, performance.gpu_offload_layers),
+                         ("qwen3-1.7b", 3.0, 4, 4096, 0, False, 0))
 
 
 class AIControllerTests(unittest.TestCase):
@@ -140,7 +145,8 @@ class AIControllerTests(unittest.TestCase):
         self.assertEqual(controller.state, AIState.DISABLED)
 
     def test_memory_admission_rejects_and_stops_worker(self):
-        controller = self.controller(available=5.0)
+        # Default Adaptive config has 3.0 GiB cap + 1.5 GiB reserve = 4.5 GiB required.
+        controller = self.controller(available=4.0)
         with self.assertRaises(ResourceViolation):
             controller.classify_synthetic("note.txt")
         self.assertFalse(controller.worker.is_running)

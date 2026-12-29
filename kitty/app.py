@@ -452,12 +452,17 @@ class Controller(F.NSObject):
         self._refresh_ai_menu()
 
     def chooseAIMode_(self, sender):
-        modes = ("Eco", "Balanced", "Performance", "Custom")
+        modes = ("Adaptive", "Eco", "Balanced", "Performance", "Custom")
         alert = A.NSAlert.alloc().init()
         alert.setMessageText_("Choose AI operating mode")
+        alert.setInformativeText_(
+            "All operating modes use Qwen3 1.7B CPU-only. Adaptive is the default (2-thread cap); "
+            "manual RAM, CPU, and context limits are always treated as hard maximums."
+        )
         popup = A.NSPopUpButton.alloc().initWithFrame_pullsDown_(A.NSMakeRect(0, 0, 260, 28), False)
         popup.addItemsWithTitles_(list(modes))
-        popup.selectItemWithTitle_(AI_CONTROLLER.config.preset)
+        current = AI_CONTROLLER.config.preset if AI_CONTROLLER.config.preset in modes else "Adaptive"
+        popup.selectItemWithTitle_(current)
         alert.setAccessoryView_(popup)
         alert.addButtonWithTitle_("Apply")
         alert.addButtonWithTitle_("Cancel")
@@ -487,14 +492,17 @@ class Controller(F.NSObject):
         if not AI_CONTROLLER.model_installed:
             self._show_local_ai_test_result({"ok": False, "text": "Qwen3 1.7B model is not installed."})
             return
-        future = AI_CONTROLLER.infer_synthetic_async(
-            "Reply exactly with the phrase: CursorKitty local AI is ready."
+        future = AI_CONTROLLER.infer_synthetic_adaptive_async(
+            "Reply exactly with the phrase: CursorKitty local AI is ready.",
+            mode=AI_CONTROLLER.effective_mode,
         )
 
         def completed(done):
             try:
-                result = done.result()
-                payload = {"ok": True, "text": result["text"], "metrics": result}
+                outcome = done.result()
+                result = outcome["result"] if isinstance(outcome, dict) and "result" in outcome else outcome
+                profile = outcome.get("profile") if isinstance(outcome, dict) else None
+                payload = {"ok": True, "text": result["text"], "metrics": result, "profile": profile}
             except Exception as exc:
                 payload = {"ok": False, "text": str(exc)}
             self.performSelectorOnMainThread_withObject_waitUntilDone_(
@@ -512,8 +520,11 @@ class Controller(F.NSObject):
         alert.setMessageText_("Local AI test completed" if payload.get("ok") else "Local AI test unavailable")
         details = payload.get("text", "No result")
         metrics = payload.get("metrics")
+        profile = payload.get("profile")
+        if profile:
+            details += f"\n\nProfile: {profile}"
         if metrics:
-            details += (f"\n\nModel load: {metrics['load_time_ms']:.0f} ms; "
+            details += (f"\nModel load: {metrics['load_time_ms']:.0f} ms; "
                         f"inference: {metrics['inference_time_ms']:.0f} ms; "
                         f"{metrics['tokens_per_second']:.2f} tokens/s")
         alert.setInformativeText_(details)

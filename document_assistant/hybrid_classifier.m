@@ -585,3 +585,82 @@ CKClassificationResult *CKCombineClassification(NSString *originalFilename,
     CKApplyFilenamePolicy(res, originalFilename, ext, nil, signals);
     return res;
 }
+
+@implementation CKAdaptiveProfile
+@end
+
+NSUInteger CKEstimatePromptTokens(NSString *prompt) {
+    NSUInteger bytes = [prompt lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return (NSUInteger)((double)bytes / 3.2) + 32;
+}
+
+CKAdaptiveProfile * _Nullable CKSelectAdaptiveProfile(NSString *mode,
+                                                      uint64_t maxRamBudgetBytes,
+                                                      NSInteger maxCPUThreads,
+                                                      int64_t maxContextTokens,
+                                                      uint64_t systemAvailableBytes,
+                                                      uint64_t systemReserveBytes,
+                                                      NSUInteger promptTokens,
+                                                      NSUInteger maxGeneratedTokens,
+                                                      int64_t minContextTokens) {
+    static const uint64_t k25GiB = 2560ULL * 1024 * 1024;
+    static const uint64_t k30GiB = 3072ULL * 1024 * 1024;
+    struct ProfileSpec {
+        const char *name;
+        NSInteger threads;
+        int64_t ctx;
+        uint64_t budget;
+    };
+    static const struct ProfileSpec kSpecs[] = {
+        {"eco-1t-1024", 1, 1024, k25GiB},
+        {"eco-2t-1024", 2, 1024, k25GiB},
+        {"balanced-2t-2048", 2, 2048, k25GiB},
+        {"perf-4t-2048", 4, 2048, k25GiB},
+        {"deep-2t-4096", 2, 4096, k30GiB},
+    };
+    static const NSUInteger kCount = sizeof(kSpecs) / sizeof(kSpecs[0]);
+
+    int64_t requiredCtx = (int64_t)(promptTokens + maxGeneratedTokens);
+    if (minContextTokens > requiredCtx) requiredCtx = minContextTokens;
+
+    NSMutableArray<CKAdaptiveProfile *> *eligible = [NSMutableArray array];
+    for (NSUInteger i = 0; i < kCount; i++) {
+        const struct ProfileSpec *s = &kSpecs[i];
+        if (s->budget > maxRamBudgetBytes) continue;
+        if (s->threads > maxCPUThreads) continue;
+        if (s->ctx > maxContextTokens) continue;
+        if (s->ctx < requiredCtx) continue;
+        if (systemAvailableBytes < s->budget + systemReserveBytes) continue;
+        CKAdaptiveProfile *p = [[CKAdaptiveProfile alloc] init];
+        p.name = [NSString stringWithUTF8String:s->name];
+        p.cpuThreads = s->threads;
+        p.contextTokens = s->ctx;
+        p.ramBudgetBytes = s->budget;
+        [eligible addObject:p];
+    }
+    if (eligible.count == 0) return nil;
+
+    NSString *norm = [mode ?: @"Adaptive" lowercaseString];
+    if ([norm isEqual:@"eco"]) {
+        return [eligible sortedArrayUsingComparator:^NSComparisonResult(CKAdaptiveProfile *a, CKAdaptiveProfile *b) {
+            if (a.contextTokens != b.contextTokens) return a.contextTokens < b.contextTokens ? NSOrderedAscending : NSOrderedDescending;
+            if (a.cpuThreads != b.cpuThreads) return a.cpuThreads < b.cpuThreads ? NSOrderedAscending : NSOrderedDescending;
+            return a.ramBudgetBytes < b.ramBudgetBytes ? NSOrderedAscending : NSOrderedDescending;
+        }].firstObject;
+    }
+    if ([norm isEqual:@"performance"]) {
+        return [eligible sortedArrayUsingComparator:^NSComparisonResult(CKAdaptiveProfile *a, CKAdaptiveProfile *b) {
+            if (a.cpuThreads != b.cpuThreads) return a.cpuThreads > b.cpuThreads ? NSOrderedAscending : NSOrderedDescending;
+            if (a.contextTokens != b.contextTokens) return a.contextTokens > b.contextTokens ? NSOrderedAscending : NSOrderedDescending;
+            return a.ramBudgetBytes > b.ramBudgetBytes ? NSOrderedAscending : NSOrderedDescending;
+        }].firstObject;
+    }
+    // Adaptive / Balanced: prefer smallest safe RAM budget with 2 threads when available.
+    return [eligible sortedArrayUsingComparator:^NSComparisonResult(CKAdaptiveProfile *a, CKAdaptiveProfile *b) {
+        if (a.ramBudgetBytes != b.ramBudgetBytes) return a.ramBudgetBytes < b.ramBudgetBytes ? NSOrderedAscending : NSOrderedDescending;
+        if (a.contextTokens != b.contextTokens) return a.contextTokens < b.contextTokens ? NSOrderedAscending : NSOrderedDescending;
+        BOOL aTwo = (a.cpuThreads == 2), bTwo = (b.cpuThreads == 2);
+        if (aTwo != bTwo) return aTwo ? NSOrderedAscending : NSOrderedDescending;
+        return a.cpuThreads > b.cpuThreads ? NSOrderedAscending : NSOrderedDescending;
+    }].firstObject;
+}

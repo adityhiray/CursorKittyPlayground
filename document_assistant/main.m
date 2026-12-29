@@ -421,7 +421,9 @@ static NSString *CKCreateHostProbeFile(void) {
 @property(nonatomic, strong) NSButton *resetLockoutButton;
 @property(nonatomic, strong) NSPopUpButton *threadsPopup;
 @property(nonatomic, strong) NSPopUpButton *ramPopup;
+@property(nonatomic, strong) NSPopUpButton *contextPopup;
 @property(nonatomic, strong) NSPopUpButton *modePopup;
+@property(nonatomic, strong) NSTextField *activeProfileLabel;
 @property(nonatomic, strong) NSButton *summaryCheckbox;
 @property(nonatomic, strong) NSButton *mappingsButton;
 @property(nonatomic, strong) NSButton *previewDirButton;
@@ -508,27 +510,36 @@ static NSString *CKCreateHostProbeFile(void) {
     self.previewDirButton.action = @selector(previewSyntheticDirectory:);
     [content addSubview:self.previewDirButton];
 
-    NSTextField *threadsLabel = [NSTextField labelWithString:@"CPU threads:"];
-    threadsLabel.frame = NSMakeRect(20, 404, 86, 20);
+    NSTextField *threadsLabel = [NSTextField labelWithString:@"Max CPU:"];
+    threadsLabel.frame = NSMakeRect(20, 404, 62, 20);
     [content addSubview:threadsLabel];
 
-    self.threadsPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(108, 400, 70, 26) pullsDown:NO];
+    self.threadsPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(84, 400, 62, 26) pullsDown:NO];
     [self.threadsPopup addItemsWithTitles:@[@"1", @"2", @"4"]];
     [self.threadsPopup selectItemWithTitle:@"2"];
     [content addSubview:self.threadsPopup];
 
-    NSTextField *ramLabel = [NSTextField labelWithString:@"RAM budget:"];
-    ramLabel.frame = NSMakeRect(198, 404, 86, 20);
+    NSTextField *ramLabel = [NSTextField labelWithString:@"Max RAM:"];
+    ramLabel.frame = NSMakeRect(154, 404, 64, 20);
     [content addSubview:ramLabel];
 
-    self.ramPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(284, 400, 95, 26) pullsDown:NO];
-    [self.ramPopup addItemsWithTitles:@[@"2 GiB", @"3 GiB", @"4 GiB", @"6 GiB"]];
+    self.ramPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(220, 400, 86, 26) pullsDown:NO];
+    [self.ramPopup addItemsWithTitles:@[@"2.5 GiB", @"3 GiB", @"4 GiB", @"6 GiB"]];
     [self.ramPopup selectItemWithTitle:@"3 GiB"];
     [content addSubview:self.ramPopup];
 
-    NSTextField *policyLabel = [NSTextField labelWithString:@"Reserve: 1.5 GiB • XPC Sandbox • Preview only"];
-    policyLabel.frame = NSMakeRect(392, 404, 308, 20);
-    [content addSubview:policyLabel];
+    NSTextField *ctxLabel = [NSTextField labelWithString:@"Max ctx:"];
+    ctxLabel.frame = NSMakeRect(314, 404, 56, 20);
+    [content addSubview:ctxLabel];
+
+    self.contextPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(372, 400, 74, 26) pullsDown:NO];
+    [self.contextPopup addItemsWithTitles:@[@"1024", @"2048", @"4096"]];
+    [self.contextPopup selectItemWithTitle:@"4096"];
+    [content addSubview:self.contextPopup];
+
+    self.activeProfileLabel = [NSTextField labelWithString:@"Profile: idle • Reserve 1.5 GiB"];
+    self.activeProfileLabel.frame = NSMakeRect(454, 404, 246, 20);
+    [content addSubview:self.activeProfileLabel];
 
     self.status = [NSTextField labelWithString:@"Personal documents are disabled; only bundled synthetic samples are accepted."];
     self.status.frame = NSMakeRect(20, 368, 680, 24);
@@ -573,10 +584,15 @@ static NSString *CKCreateHostProbeFile(void) {
 
 - (uint64_t)selectedRamBudgetBytes {
     NSString *title = self.ramPopup.titleOfSelectedItem;
-    if ([title isEqual:@"2 GiB"]) return 2ULL * 1024 * 1024 * 1024;
+    if ([title isEqual:@"2.5 GiB"]) return 2560ULL * 1024 * 1024;
     if ([title isEqual:@"4 GiB"]) return 4ULL * 1024 * 1024 * 1024;
     if ([title isEqual:@"6 GiB"]) return 6ULL * 1024 * 1024 * 1024;
     return CKDefaultRamBudgetBytes;
+}
+
+- (int64_t)selectedMaxContextTokens {
+    NSInteger val = self.contextPopup.titleOfSelectedItem.integerValue;
+    return (val == 1024 || val == 2048 || val == 4096) ? (int64_t)val : 4096;
 }
 
 - (BOOL)isCancelled {
@@ -917,20 +933,24 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
         self.status.stringValue = otherDetail ?: @"Another local model worker is already active.";
         return;
     }
-    NSInteger cpuThreads = [self selectedCPUThreads];
-    uint64_t ramBudget = [self selectedRamBudgetBytes];
-    uint64_t avail = CKEstimatedAvailableMemory();
-    if (avail < ramBudget + CKMemoryReserveBytes) {
-        self.status.stringValue = [NSString stringWithFormat:
-            @"Insufficient memory (%.2f GiB available; %.2f GiB required for budget + 1.5 GiB reserve).",
-            (double)avail / (1024.0 * 1024.0 * 1024.0),
-            (double)(ramBudget + CKMemoryReserveBytes) / (1024.0 * 1024.0 * 1024.0)];
-        return;
-    }
-
+    NSInteger maxThreads = [self selectedCPUThreads];
+    uint64_t maxRamBudget = [self selectedRamBudgetBytes];
+    int64_t maxContext = [self selectedMaxContextTokens];
     NSString *prompt = CKBuildHybridPrompt(filename, text, signals);
     if ([prompt lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > CKMaxPromptBytes) {
         self.status.stringValue = @"Refused: synthetic prompt exceeds worker text limit.";
+        return;
+    }
+    NSUInteger estTokens = CKEstimatePromptTokens(prompt);
+    CKAdaptiveProfile *profile = CKSelectAdaptiveProfile(@"Adaptive", maxRamBudget, maxThreads, maxContext,
+                                                         CKEstimatedAvailableMemory(), CKMemoryReserveBytes,
+                                                         estTokens, (NSUInteger)CKDefaultGeneratedTokens, 0);
+    if (!profile) {
+        self.activeProfileLabel.stringValue = @"Profile: Waiting for resources";
+        self.status.stringValue = @"Waiting for resources (insufficient memory for safe profile + 1.5 GiB reserve). Falling back to deterministic review.";
+        CKClassificationResult *fallback = CKCombineClassification(filename, sourceExtension, text, signals, nil);
+        fallback.suggestedFolder = CKApplyFolderMapping(fallback.category, fallback.suggestedFolder, self.folderMappings);
+        self.preview.string = [fallback formattedPreview];
         return;
     }
     @synchronized (self) {
@@ -938,9 +958,12 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
         self.busy = YES;
     }
     self.chooseButton.enabled = NO;
+    self.activeProfileLabel.stringValue = [NSString stringWithFormat:@"Profile: %@ (%.1f GiB)",
+                                           profile.name, (double)profile.ramBudgetBytes / (1024.0 * 1024.0 * 1024.0)];
     self.status.stringValue = [NSString stringWithFormat:
-        @"Verifying XPC sandbox and running CPU-only Qwen3 1.7B (%ld threads, %.0f GiB budget)…",
-        (long)cpuThreads, (double)ramBudget / (1024.0 * 1024.0 * 1024.0)];
+        @"Verifying XPC sandbox and running %@ (%ldT, ctx %lld, %.1f GiB budget)…",
+        profile.name, (long)profile.cpuThreads, profile.contextTokens,
+        (double)profile.ramBudgetBytes / (1024.0 * 1024.0 * 1024.0)];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *result = [self runXPCInferenceWithPrompt:prompt
@@ -948,10 +971,12 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
                                                sourceExtension:sourceExtension
                                                   documentText:text
                                                        signals:signals
-                                                    cpuThreads:cpuThreads
-                                                     ramBudget:ramBudget];
+                                                    cpuThreads:profile.cpuThreads
+                                                 contextTokens:profile.contextTokens
+                                                     ramBudget:profile.ramBudgetBytes];
         dispatch_async(dispatch_get_main_queue(), ^{
             @synchronized (self) { self.busy = NO; }
+            self.activeProfileLabel.stringValue = @"Profile: idle • Reserve 1.5 GiB";
             if (!self.securityLockedOut) self.chooseButton.enabled = YES;
             if ([self isCancelled] || self.securityLockedOut) return;
             self.status.stringValue = [result[@"ok"] boolValue]
@@ -968,6 +993,7 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
                                documentText:(NSString *)documentText
                                     signals:(CKSignalAnalysis *)signals
                                  cpuThreads:(NSInteger)cpuThreads
+                              contextTokens:(int64_t)contextTokens
                                   ramBudget:(uint64_t)ramBudget {
     int lockFd = CKAcquireContainerLock();
     if (lockFd < 0) {
@@ -1018,7 +1044,7 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
     xpc_dictionary_set_string(inferMsg, "prompt", prompt.UTF8String);
     xpc_dictionary_set_string(inferMsg, "probe_path", probePath.UTF8String);
     xpc_dictionary_set_int64(inferMsg, "cpu_threads", (int64_t)cpuThreads);
-    xpc_dictionary_set_int64(inferMsg, "context_tokens", CKDefaultContextTokens);
+    xpc_dictionary_set_int64(inferMsg, "context_tokens", contextTokens);
     xpc_dictionary_set_int64(inferMsg, "max_generated_tokens", CKDefaultGeneratedTokens);
     xpc_dictionary_set_int64(inferMsg, "gpu_offload_layers", 0);
     xpc_dictionary_set_int64(inferMsg, "ram_budget_bytes", (int64_t)ramBudget);
@@ -1570,7 +1596,10 @@ static int CKRunBatchPreviewSmart(void) {
             return 1;
         }
         uint64_t avail = CKEstimatedAvailableMemory();
-        BOOL canUseLLM = (avail >= CKDefaultRamBudgetBytes + CKMemoryReserveBytes);
+        CKAdaptiveProfile *batchProfile = CKSelectAdaptiveProfile(@"Adaptive", CKDefaultRamBudgetBytes, 2, 4096,
+                                                                  avail, CKMemoryReserveBytes, 700,
+                                                                  (NSUInteger)CKDefaultGeneratedTokens, 0);
+        BOOL canUseLLM = (batchProfile != nil);
         NSMutableArray<NSMutableDictionary *> *entries = [NSMutableArray array];
         BOOL anyLLMUsed = NO;
         pid_t xpcPid = 0;
@@ -1620,11 +1649,11 @@ static int CKRunBatchPreviewSmart(void) {
                     xpc_dictionary_set_string(inf, "op", "infer");
                     xpc_dictionary_set_string(inf, "prompt", prompt.UTF8String);
                     xpc_dictionary_set_string(inf, "probe_path", probePath.UTF8String);
-                    xpc_dictionary_set_int64(inf, "cpu_threads", 2);
-                    xpc_dictionary_set_int64(inf, "context_tokens", CKDefaultContextTokens);
+                    xpc_dictionary_set_int64(inf, "cpu_threads", (int64_t)batchProfile.cpuThreads);
+                    xpc_dictionary_set_int64(inf, "context_tokens", batchProfile.contextTokens);
                     xpc_dictionary_set_int64(inf, "max_generated_tokens", CKDefaultGeneratedTokens);
                     xpc_dictionary_set_int64(inf, "gpu_offload_layers", 0);
-                    xpc_dictionary_set_int64(inf, "ram_budget_bytes", (int64_t)CKDefaultRamBudgetBytes);
+                    xpc_dictionary_set_int64(inf, "ram_budget_bytes", (int64_t)batchProfile.ramBudgetBytes);
                     xpc_dictionary_set_bool(inf, "unload_immediately", false);
                     xpc_dictionary_set_int64(inf, "tcp4_port", 1);
                     xpc_dictionary_set_int64(inf, "udp4_port", 1);

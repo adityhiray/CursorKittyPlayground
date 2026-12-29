@@ -65,8 +65,11 @@ class _ConversationWindowController(A.NSObject):
         self.input_scroll.setDocumentView_(self.input_text)
         content.addSubview_(self.input_scroll)
 
-        self.send_button = self._button("Send", A.NSMakeRect(490, 60, 110, 30), "sendMessage:")
+        self.send_button = self._button("Send", A.NSMakeRect(490, 74, 110, 28), "sendMessage:")
         self.send_button.setAutoresizingMask_(A.NSViewMinXMargin | A.NSViewMinYMargin)
+        self.cancel_button = self._button("Cancel", A.NSMakeRect(490, 44, 110, 26), "cancelRequest:")
+        self.cancel_button.setAutoresizingMask_(A.NSViewMinXMargin | A.NSViewMinYMargin)
+        self.cancel_button.setEnabled_(False)
         self.clear_button = self._button("Clear Conversation", A.NSMakeRect(18, 9, 150, 28), "clearConversation:")
         self.clear_button.setAutoresizingMask_(A.NSViewMaxYMargin)
         self.action_button = self._button("No suggested action", A.NSMakeRect(178, 9, 260, 28), "confirmAction:")
@@ -96,13 +99,26 @@ class _ConversationWindowController(A.NSObject):
     def _refresh_status(self):
         if not self.ai_controller.config.enabled:
             status = "AI disabled"
+        elif self.ai_controller.state.value == "Waiting for resources":
+            status = "Waiting for resources…"
+        elif getattr(self.ai_controller, "active_profile_name", None):
+            status = f"{self.ai_controller.active_profile_name}"
         else:
             status = self.ai_controller.model_status
         self.status_label.setStringValue_(status)
+        busy = bool(self.future and not self.future.done())
         self.send_button.setEnabled_(
             self.ai_controller.config.enabled and self.ai_controller.model_installed
-            and not self.ai_controller.worker.locked_out and not (self.future and not self.future.done())
+            and not self.ai_controller.worker.locked_out and not busy
         )
+        self.cancel_button.setEnabled_(busy)
+
+    def cancelRequest_(self, sender):
+        self.request_generation += 1
+        if self.future is not None and not self.future.done():
+            self.ai_controller.cancel_active_request()
+        self.input_text.setEditable_(True)
+        self._refresh_status()
 
     @objc.python_method
     def _kitty_state(self):
@@ -146,7 +162,9 @@ class _ConversationWindowController(A.NSObject):
         self.request_generation += 1
         generation = self.request_generation
         ai_generation = self.ai_controller.lifecycle_generation
-        self.future = self.ai_controller.infer_synthetic_async(prompt)
+        self.future = self.ai_controller.infer_synthetic_adaptive_async(
+            prompt, mode=self.ai_controller.effective_mode
+        )
         self._refresh_status()
 
         def completed(done):
@@ -167,7 +185,9 @@ class _ConversationWindowController(A.NSObject):
             self._refresh_status()
             return
         try:
-            response = parse_model_reply(future.result()["text"])
+            payload = future.result()
+            raw_text = payload["result"]["text"] if isinstance(payload, dict) and "result" in payload else payload["text"]
+            response = parse_model_reply(raw_text)
             self.session.add_exchange(user_text, response)
             self._append(f"\nKitty: {response.text}\n")
             self.pending_action = response.action
