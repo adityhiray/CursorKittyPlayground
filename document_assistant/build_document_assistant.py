@@ -119,6 +119,7 @@ def build():
         SOURCE / "user_rules.m",
         SOURCE / "rules_ui.m",
         SOURCE / "batch_ui.m",
+        SOURCE / "preview_ui.m",
         "-o", app_macos / "CursorKittyDocumentAssistant",
     ])
     shutil.copytree(SOURCE / "SyntheticDocuments", app_resources / "SyntheticDocuments")

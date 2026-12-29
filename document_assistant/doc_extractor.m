@@ -2,7 +2,9 @@
 #import "adversarial_guard.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <PDFKit/PDFKit.h>
+#import <errno.h>
 #import <fcntl.h>
+#import <string.h>
 #import <sys/stat.h>
 #import <unistd.h>
 #import <zlib.h>
@@ -24,29 +26,53 @@ CKDocumentIntake *CKReadImmutableDocumentBuffer(NSURL *fileURL,
         if (errorOut) *errorOut = @"Invalid document URL.";
         return nil;
     }
-    int fd = open(fileURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    NSString *path = fileURL.path;
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    NSString *baseName = path.lastPathComponent;
+    if (!parentPath.length || !baseName.length || [baseName isEqual:@"."] || [baseName isEqual:@".."] ||
+        [baseName containsString:@"/"]) {
+        if (errorOut) *errorOut = @"Invalid document path components.";
+        return nil;
+    }
+    int dirFd = open(parentPath.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dirFd < 0) {
+        if (errorOut) *errorOut = @"Parent directory could not be opened safely (missing or symlink).";
+        return nil;
+    }
+    struct stat dirBefore;
+    if (fstat(dirFd, &dirBefore) != 0 || !S_ISDIR(dirBefore.st_mode)) {
+        close(dirFd);
+        if (errorOut) *errorOut = @"Parent directory metadata could not be verified.";
+        return nil;
+    }
+    int fd = openat(dirFd, baseName.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
+        close(dirFd);
         if (errorOut) *errorOut = @"Document could not be opened (missing, unreadable, or symlink).";
         return nil;
     }
     struct stat before;
     if (fstat(fd, &before) != 0) {
         close(fd);
+        close(dirFd);
         if (errorOut) *errorOut = @"Document metadata could not be inspected.";
         return nil;
     }
     if (!S_ISREG(before.st_mode)) {
         close(fd);
+        close(dirFd);
         if (errorOut) *errorOut = @"Only regular files are supported.";
         return nil;
     }
     if (before.st_nlink != 1) {
         close(fd);
+        close(dirFd);
         if (errorOut) *errorOut = @"Hardlinked documents are refused.";
         return nil;
     }
     if (before.st_size <= 0 || (uint64_t)before.st_size > maxFileBytes) {
         close(fd);
+        close(dirFd);
         if (errorOut) *errorOut = @"Document is empty or exceeds strict pre-read file size limit.";
         return nil;
     }
@@ -56,20 +82,26 @@ CKDocumentIntake *CKReadImmutableDocumentBuffer(NSURL *fileURL,
     while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
         if (buf.length + (NSUInteger)n > maxFileBytes) {
             close(fd);
+            close(dirFd);
             if (errorOut) *errorOut = @"Document grew past strict size limit during intake.";
             return nil;
         }
         [buf appendBytes:chunk length:(NSUInteger)n];
     }
     struct stat after;
+    struct stat dirAfter;
     int afterOK = fstat(fd, &after);
+    int dirAfterOK = fstat(dirFd, &dirAfter);
     close(fd);
-    if (n < 0 || afterOK != 0 ||
+    close(dirFd);
+    if (n < 0 || afterOK != 0 || dirAfterOK != 0 ||
+        dirAfter.st_ino != dirBefore.st_ino ||
+        dirAfter.st_dev != dirBefore.st_dev ||
         after.st_ino != before.st_ino ||
         after.st_dev != before.st_dev ||
         after.st_size != before.st_size ||
         after.st_nlink != 1) {
-        if (errorOut) *errorOut = @"Document identity changed during intake.";
+        if (errorOut) *errorOut = @"Document or parent directory identity changed during intake.";
         return nil;
     }
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
@@ -79,7 +111,100 @@ CKDocumentIntake *CKReadImmutableDocumentBuffer(NSURL *fileURL,
         [hex appendFormat:@"%02x", digest[i]];
     }
     CKDocumentIntake *intake = [[CKDocumentIntake alloc] init];
-    intake.filename = fileURL.lastPathComponent ?: @"";
+    intake.filename = baseName;
+    intake.extension = (fileURL.pathExtension ?: @"").lowercaseString;
+    intake.rawData = [buf copy]; // immutable snapshot
+    intake.sha256 = hex;
+    intake.fileSize = (uint64_t)buf.length;
+    intake.inode = (uint64_t)before.st_ino;
+    return intake;
+}
+
+CKDocumentIntake *CKReadIndividuallyAuthorizedFileBuffer(NSURL *fileURL,
+                                                         NSUInteger maxFileBytes,
+                                                         NSString **errorOut) {
+    if (!fileURL || !fileURL.isFileURL) {
+        if (errorOut) *errorOut = @"Invalid document URL.";
+        return nil;
+    }
+    NSString *path = fileURL.path;
+    NSString *baseName = path.lastPathComponent;
+    if (!path.length || !baseName.length || [baseName isEqual:@"."] || [baseName isEqual:@".."]) {
+        if (errorOut) *errorOut = @"Invalid document path.";
+        return nil;
+    }
+    errno = 0;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        int e = errno;
+        if (errorOut) {
+            *errorOut = [NSString stringWithFormat:@"Could not open selected file (errno=%d: %s).", e, strerror(e)];
+        }
+        return nil;
+    }
+    struct stat before;
+    if (fstat(fd, &before) != 0) {
+        int e = errno;
+        close(fd);
+        if (errorOut) {
+            *errorOut = [NSString stringWithFormat:@"Could not inspect selected file (errno=%d: %s).", e, strerror(e)];
+        }
+        return nil;
+    }
+    if (!S_ISREG(before.st_mode)) {
+        close(fd);
+        if (errorOut) *errorOut = @"Only regular files are supported (directories, FIFOs, and devices are refused).";
+        return nil;
+    }
+    if (before.st_nlink != 1) {
+        close(fd);
+        if (errorOut) *errorOut = @"Hardlinked documents are refused (link count must be 1).";
+        return nil;
+    }
+    if (before.st_size <= 0 || (uint64_t)before.st_size > maxFileBytes) {
+        close(fd);
+        if (errorOut) *errorOut = @"Document is empty or exceeds strict 64 KiB file size limit.";
+        return nil;
+    }
+    NSMutableData *buf = [NSMutableData dataWithCapacity:(NSUInteger)before.st_size];
+    uint8_t chunk[8192];
+    ssize_t n = 0;
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        if (buf.length + (NSUInteger)n > maxFileBytes) {
+            close(fd);
+            if (errorOut) *errorOut = @"Document grew past strict 64 KiB limit during intake.";
+            return nil;
+        }
+        [buf appendBytes:chunk length:(NSUInteger)n];
+    }
+    int readErr = errno;
+    struct stat after;
+    int afterOK = fstat(fd, &after);
+    close(fd);
+    if (n < 0) {
+        if (errorOut) {
+            *errorOut = [NSString stringWithFormat:@"Failed reading selected file (errno=%d: %s).", readErr, strerror(readErr)];
+        }
+        return nil;
+    }
+    if (afterOK != 0 ||
+        after.st_ino != before.st_ino ||
+        after.st_dev != before.st_dev ||
+        after.st_size != before.st_size ||
+        after.st_mtimespec.tv_sec != before.st_mtimespec.tv_sec ||
+        after.st_mtimespec.tv_nsec != before.st_mtimespec.tv_nsec ||
+        after.st_nlink != 1) {
+        if (errorOut) *errorOut = @"Document identity or modification time changed during intake.";
+        return nil;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(buf.bytes, (CC_LONG)buf.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    CKDocumentIntake *intake = [[CKDocumentIntake alloc] init];
+    intake.filename = baseName;
     intake.extension = (fileURL.pathExtension ?: @"").lowercaseString;
     intake.rawData = [buf copy]; // immutable snapshot
     intake.sha256 = hex;

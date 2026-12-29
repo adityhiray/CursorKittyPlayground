@@ -14,11 +14,21 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) uint64_t inode;
 @end
 
-// Single bounded, immutable intake: opens with O_NOFOLLOW, rejects symlinks,
-// hardlinks (st_nlink != 1), non-regular files, oversized files, and identity changes.
+// Single bounded, immutable intake for synthetic workspace files: opens parent
+// directory with O_DIRECTORY | O_NOFOLLOW, then file with openat(..., O_NOFOLLOW).
+// Rejects symlinks, hardlinks (st_nlink != 1), non-regular files, oversized files,
+// and identity changes.
 CKDocumentIntake * _Nullable CKReadImmutableDocumentBuffer(NSURL *fileURL,
                                                            NSUInteger maxFileBytes,
                                                            NSString * _Nullable * _Nullable errorOut);
+
+// Dedicated safe intake for individually user-selected files under App Sandbox
+// (com.apple.security.files.user-selected.read-only), where parent-directory open
+// is denied. Uses a single O_RDONLY | O_NOFOLLOW | O_NONBLOCK descriptor on the
+// selected file URL without requesting parent-directory access.
+CKDocumentIntake * _Nullable CKReadIndividuallyAuthorizedFileBuffer(NSURL *fileURL,
+                                                                    NSUInteger maxFileBytes,
+                                                                    NSString * _Nullable * _Nullable errorOut);
 
 // Extracts text directly from the already-read immutable NSData buffer (never reopens path).
 NSString * _Nullable CKExtractTextFromBuffer(NSData *rawData,

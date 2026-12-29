@@ -462,7 +462,22 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             continue;
         }
 
-        // 4. Extract text directly from the SAME immutable buffer (never reopens path).
+        // 4. Verify trusted synthetic fixture provenance via signed SHA-256 manifest
+        //    BEFORE parsing/extracting text (when configured).
+        if (self.manifestVerifier && !self.manifestVerifier(name, intake.sha256)) {
+            row.category = @"Needs security review";
+            row.destinationFolderName = @"Needs security review";
+            row.suggestedFilename = name;
+            row.renameSuggested = NO;
+            row.securityBlocked = YES;
+            row.reviewBlocked = YES;
+            row.statusText = @"Needs security review";
+            row.explanation = @"Refused before parsing: SHA-256 does not match signed synthetic fixture manifest.";
+            [newRows addObject:row];
+            continue;
+        }
+
+        // 5. Extract text directly from the SAME immutable buffer (never reopens path).
         NSString *extractErr = nil;
         NSString *text = CKExtractTextFromBuffer(rawBuf, ext, CKMaxDocumentBytes, &extractErr);
         CKAdversarialReport *adv = CKInspectAdversarialInput(name, ext, text, rawBuf);
@@ -480,23 +495,7 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             [newRows addObject:row];
             continue;
         }
-
-        // 5. Verify trusted synthetic fixture provenance via SHA-256 manifest (when configured)
-        //    plus baseline marker check.
-        if (self.manifestVerifier) {
-            if (!self.manifestVerifier(name, intake.sha256)) {
-                row.category = @"Needs security review";
-                row.destinationFolderName = @"Needs security review";
-                row.suggestedFilename = name;
-                row.renameSuggested = NO;
-                row.securityBlocked = YES;
-                row.reviewBlocked = YES;
-                row.statusText = @"Needs security review";
-                row.explanation = @"Refused: SHA-256 does not match signed synthetic fixture manifest.";
-                [newRows addObject:row];
-                continue;
-            }
-        } else if (!text || ![text containsString:@"CURSORKITTY_SYNTHETIC_DOCUMENT_V1"]) {
+        if (!self.manifestVerifier && (!text || ![text containsString:@"CURSORKITTY_SYNTHETIC_DOCUMENT_V1"])) {
             row.category = @"Needs security review";
             row.destinationFolderName = @"Needs security review";
             row.suggestedFilename = name;
