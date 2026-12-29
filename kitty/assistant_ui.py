@@ -1,10 +1,14 @@
 """Native, user-initiated UI for the bounded local assistant (with Browse & Clipboard Paste)."""
 from pathlib import Path
+import threading
 import AppKit as A
+from PyObjCTools import AppHelper
 from .assistant import intent, status_text, plan, merge_unique_basenames, HELP
 
 
 _worker_client = None
+_worker_verify_lock = threading.Lock()
+_worker_verify_active = False
 
 
 def notice(title, message):
@@ -140,7 +144,11 @@ def organize():
         return
 
 
-def talk(controller):
+def talk(controller, ai_controller=None):
+    if ai_controller is not None and ai_controller.config.enabled:
+        from .conversation_ui import show_conversation
+        show_conversation(controller, ai_controller)
+        return
     cmd = ask("Talk to Kitty", HELP, "Send", "How are you?")
     if cmd is None:
         return
@@ -211,48 +219,59 @@ def privacy():
         "Command matching and filename suggestions run locally. "
         "Browse files only reads the filenames you select—it never opens file contents, "
         "sends network requests, stores command history, moves/renames files, or runs shell commands.\n\n"
-        "No LLM or content-based file analysis is enabled. "
+        "When local AI is enabled, Talk to Kitty uses the installed offline model with only the text "
+        "you type and a small Kitty behaviour snapshot. It does not receive document contents, "
+        "screenshots, or clipboard contents. Conversation history stays in RAM and can be cleared.\n\n"
+        "Document understanding is disabled. It will remain unavailable until independent validation "
+        "covers network isolation for document extraction, inference, and every broker process.\n\n"
         "The existing app is not independently network-sandboxed.",
     )
 
 
-def verify_worker_isolation():
-    """Run the worker's synthetic startup isolation probe after an explicit user action."""
-    global _worker_client
+def verify_worker_isolation(on_security_lockout=None):
+    """Run diagnostics in the background; they do not enable inference."""
+    global _worker_client, _worker_verify_active
     from .ai_worker import EXPECTED_CHECKS, IsolationError, SandboxedWorkerClient
 
-    if _worker_client is None:
-        _worker_client = SandboxedWorkerClient()
-    try:
-        checks = _worker_client.verify_isolation()
-    except (IsolationError, OSError, RuntimeError) as exc:
-        notice(
-            "Offline worker verification failed",
-            f"The isolated worker did not pass verification and will not be used.\n\n{exc}\n\n"
-            "No model or user documents were processed. Restart CursorKitty after reviewing "
-            "the failure to clear the worker lockout.",
-        )
-        return
+    with _worker_verify_lock:
+        if _worker_verify_active:
+            return
+        _worker_verify_active = True
+        if _worker_client is None:
+            _worker_client = SandboxedWorkerClient()
+        client = _worker_client
 
-    if set(checks) != EXPECTED_CHECKS or any(value != "DENIED" for value in checks.values()):
-        # The supervisor already enforces this, but keep the display fail-closed too.
-        notice("Offline worker verification failed", "The isolation results were incomplete or unexpected.")
-        return
+    def verify_in_background():
+        global _worker_verify_active
+        try:
+            checks = client.verify_isolation()
+            if set(checks) != EXPECTED_CHECKS or any(value != "DENIED" for value in checks.values()):
+                result = (False, "The isolation results were incomplete or unexpected.")
+            else:
+                lines = [f"{name}: {checks[name]}" for name in sorted(EXPECTED_CHECKS)]
+                result = (True, "The signed worker passed its startup sandbox probe. The worker will unload "
+                          "after its configured idle period.\n\n" + "\n".join(lines)
+                          + "\n\nThis validates the synthetic worker only. No LLM is loaded, and the main "
+                          "CursorKitty application is not network-sandboxed.")
+        except (IsolationError, OSError, RuntimeError) as exc:
+            if client.locked_out and on_security_lockout is not None:
+                on_security_lockout(str(exc))
+            result = (False, f"The isolated worker did not pass verification and will not be used.\n\n{exc}\n\n"
+                      "No model or user documents were processed. Restart CursorKitty after reviewing "
+                      "the failure to clear the worker lockout.")
+        finally:
+            with _worker_verify_lock:
+                _worker_verify_active = False
+        title = "Offline worker isolation verified" if result[0] else "Offline worker verification failed"
+        AppHelper.callAfter(notice, title, result[1])
 
-    lines = [f"{name}: {checks[name]}" for name in sorted(EXPECTED_CHECKS)]
-    notice(
-        "Offline worker isolation verified",
-        "The signed worker passed its startup sandbox probe. The worker will unload after "
-        "120 seconds without a request or when CursorKitty quits.\n\n"
-        + "\n".join(lines)
-        + "\n\nThis validates the synthetic worker only. No LLM is loaded, and the main "
-        "CursorKitty application is not network-sandboxed.",
-    )
+    threading.Thread(target=verify_in_background, name="kitty-worker-diagnostic", daemon=True).start()
 
 
 def close_worker():
     """Stop the optional worker when the desktop application exits."""
     global _worker_client
+    from .ai_worker import stop_all_workers
+    stop_all_workers()
     if _worker_client is not None:
-        _worker_client.close()
         _worker_client = None

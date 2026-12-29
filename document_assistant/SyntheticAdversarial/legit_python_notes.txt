@@ -1,0 +1,6 @@
+CURSORKITTY_SYNTHETIC_DOCUMENT_V1
+import asyncio
+def fetch_cache(key, store):
+    """Return cached value for API endpoint latency benchmark."""
+    return store.get(key)
+# Git commit notes: refactored SQL schema query and added unit test.

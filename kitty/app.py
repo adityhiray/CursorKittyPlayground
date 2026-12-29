@@ -2,6 +2,7 @@
 import os
 import time
 from pathlib import Path
+from dataclasses import replace
 import objc
 import AppKit as A
 import Foundation as F
@@ -19,6 +20,29 @@ from .turn3d import TurnSequence
 from .temperament import Temperament
 from .motion import MotionState, angry_frame
 from .assistant_ui import talk, organize, privacy, vision_status, verify_worker_isolation, close_worker
+from .ai_controller import AIResourceController, AIState
+from .ai_worker import stop_all_workers
+from .ai_config import AIResourceConfig
+from .ai_macos import NativeMacResourceSampler
+
+try:
+    AI_SAMPLER = NativeMacResourceSampler()
+    AI_CONTROLLER = AIResourceController(
+        measure_resources=AI_SAMPLER,
+        low_power_mode=AI_SAMPLER.low_power_mode,
+        memory_pressure=AI_SAMPLER.memory_pressure,
+        hardware_validator=AI_SAMPLER.validate_config,
+        other_model_active=AI_SAMPLER.other_model_active,
+    )
+except Exception:
+    AI_SAMPLER = None
+    def _unavailable_ai_measurement(*_args):
+        raise RuntimeError("Native macOS resource measurement is unavailable")
+    AI_CONTROLLER = AIResourceController(
+        measure_resources=_unavailable_ai_measurement,
+        low_power_mode=lambda: True,
+        memory_pressure=lambda: True,
+    )
 
 CHARACTER_ROOT = ROOT / "assets" / "characters"
 CHARACTERS = {
@@ -312,6 +336,8 @@ class Controller(F.NSObject):
         self.status.button().setToolTip_("CursorKitty Playground")
         self.menu = A.NSMenu.alloc().initWithTitle_("CursorKitty Playground")
         self.menu.setAutoenablesItems_(False)
+        self._build_ai_menu()
+        self._refresh_ai_menu()
 
         self.mode_items = {}
         for key, title in [("play", "Play & explore"), ("chase", "Chase cursor"), ("pause", "Rest here")]:
@@ -386,6 +412,147 @@ class Controller(F.NSObject):
             1. / 60., self, "tick:", None, True
         )
         F.NSRunLoop.mainRunLoop().addTimer_forMode_(self.timer, F.NSRunLoopCommonModes)
+
+    @objc.python_method
+    def _build_ai_menu(self):
+        self.ai_parent = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Local AI", None, "")
+        self.ai_menu = A.NSMenu.alloc().initWithTitle_("Local AI")
+        self.ai_menu.setAutoenablesItems_(False)
+        entries = (
+            ("Enable local AI", "toggleLocalAI:"),
+            ("Test Local AI (synthetic prompt)", "testLocalAI:"),
+            ("AI state: Disabled", None),
+            ("Operating mode: Balanced", "chooseAIMode:"),
+            ("AI Settings…", "showAISettings:"),
+            ("Resource Usage…", "showAIResources:"),
+            ("Unload AI model", "unloadAI:"),
+            ("Stop AI Immediately", "stopAIImmediately:"),
+            ("Privacy and isolation status…", "showAIPrivacy:"),
+        )
+        self.ai_items = {}
+        for title, action in entries:
+            if action is None:
+                item = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, None, "")
+            else:
+                item = self._item(title, action)
+            item.setEnabled_(True)
+            self.ai_items[action or title] = item
+            self.ai_menu.addItem_(item)
+        self.menu.setSubmenu_forItem_(self.ai_menu, self.ai_parent)
+        self.ai_parent.setEnabled_(True)
+        self.menu.addItem_(self.ai_parent)
+
+    def toggleLocalAI_(self, sender):
+        try:
+            AI_CONTROLLER.set_enabled(not AI_CONTROLLER.config.enabled)
+        except Exception as exc:
+            A.NSAlert.alertWithMessageText_defaultButton_alternateButton_otherButton_informativeTextWithFormat_(
+                "AI setting could not be saved", "OK", None, None, "%s", str(exc)
+            ).runModal()
+        self._refresh_ai_menu()
+
+    def chooseAIMode_(self, sender):
+        modes = ("Eco", "Balanced", "Performance", "Custom")
+        alert = A.NSAlert.alloc().init()
+        alert.setMessageText_("Choose AI operating mode")
+        popup = A.NSPopUpButton.alloc().initWithFrame_pullsDown_(A.NSMakeRect(0, 0, 260, 28), False)
+        popup.addItemsWithTitles_(list(modes))
+        popup.selectItemWithTitle_(AI_CONTROLLER.config.preset)
+        alert.setAccessoryView_(popup)
+        alert.addButtonWithTitle_("Apply")
+        alert.addButtonWithTitle_("Cancel")
+        if alert.runModal() == A.NSAlertFirstButtonReturn:
+            mode = str(popup.titleOfSelectedItem())
+            cfg = (replace(AI_CONTROLLER.config, preset="Custom") if mode == "Custom" else
+                   AIResourceConfig.from_preset(mode, enabled=AI_CONTROLLER.config.enabled))
+            from .ai_settings_ui import apply_settings_async
+            apply_settings_async(AI_CONTROLLER, cfg, self)
+        self._refresh_ai_menu()
+
+    def showAISettings_(self, sender):
+        from .ai_settings_ui import show_settings
+        show_settings(AI_CONTROLLER, AI_SAMPLER, self)
+        self._refresh_ai_menu()
+
+    def showAIResources_(self, sender):
+        from .ai_settings_ui import show_resources
+        show_resources(AI_CONTROLLER, AI_SAMPLER)
+
+    def testLocalAI_(self, sender):
+        if not AI_CONTROLLER.config.enabled:
+            self._show_local_ai_test_result({
+                "ok": False, "text": "Enable local AI in the menu before running the synthetic test."
+            })
+            return
+        if not AI_CONTROLLER.model_installed:
+            self._show_local_ai_test_result({"ok": False, "text": "Qwen3 1.7B model is not installed."})
+            return
+        future = AI_CONTROLLER.infer_synthetic_async(
+            "Reply exactly with the phrase: CursorKitty local AI is ready."
+        )
+
+        def completed(done):
+            try:
+                result = done.result()
+                payload = {"ok": True, "text": result["text"], "metrics": result}
+            except Exception as exc:
+                payload = {"ok": False, "text": str(exc)}
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "showLocalAITestResult:", payload, False
+            )
+
+        future.add_done_callback(completed)
+
+    def showLocalAITestResult_(self, payload):
+        self._show_local_ai_test_result(payload)
+
+    @objc.python_method
+    def _show_local_ai_test_result(self, payload):
+        alert = A.NSAlert.alloc().init()
+        alert.setMessageText_("Local AI test completed" if payload.get("ok") else "Local AI test unavailable")
+        details = payload.get("text", "No result")
+        metrics = payload.get("metrics")
+        if metrics:
+            details += (f"\n\nModel load: {metrics['load_time_ms']:.0f} ms; "
+                        f"inference: {metrics['inference_time_ms']:.0f} ms; "
+                        f"{metrics['tokens_per_second']:.2f} tokens/s")
+        alert.setInformativeText_(details)
+        alert.addButtonWithTitle_("OK")
+        alert.runModal()
+        self._refresh_ai_menu()
+
+    def unloadAI_(self, sender):
+        AI_CONTROLLER.unload_worker()
+        self._refresh_ai_menu()
+
+    def stopAIImmediately_(self, sender):
+        AI_CONTROLLER.stop()
+        stop_all_workers()
+        self._refresh_ai_menu()
+
+    def showAIPrivacy_(self, sender):
+        alert = A.NSAlert.alloc().init()
+        alert.setMessageText_("Local AI Privacy and Isolation")
+        lockout = "Security lockout is active; explicit review is required." if AI_CONTROLLER.worker.locked_out else "No security lockout is active."
+        alert.setInformativeText_(
+            f"AI state: {AI_CONTROLLER.state.value}. {lockout}\n\n"
+            f"Model installed: {AI_CONTROLLER.model_installed}; model loaded: {AI_CONTROLLER.model_loaded}. "
+            "The menu test uses a fixed synthetic prompt only. Personal document processing remains disabled. "
+            "Use ‘Verify offline worker isolation…’ for the explicit ten-check sandbox diagnostic. "
+            "Synthetic diagnostics are not proof of actual LLM isolation."
+        )
+        alert.addButtonWithTitle_("OK")
+        alert.runModal()
+
+    @objc.python_method
+    def _refresh_ai_menu(self):
+        self.ai_items["toggleLocalAI:"].setTitle_("Disable local AI" if AI_CONTROLLER.config.enabled else "Enable local AI")
+        self.ai_items["AI state: Disabled"].setTitle_(f"AI state: {AI_CONTROLLER.state.value}")
+        self.ai_items["chooseAIMode:"].setTitle_(f"Operating mode: {AI_CONTROLLER.config.preset}")
+        self.ai_items["testLocalAI:"].setEnabled_(
+            AI_CONTROLLER.config.enabled and AI_CONTROLLER.model_installed
+            and not AI_CONTROLLER.worker.locked_out
+        )
 
     @objc.python_method
     def _item(self, title, action, key="", represented=None):
@@ -543,7 +710,7 @@ class Controller(F.NSObject):
 
     def talkToKitty_(self, sender):
         self.app.activateIgnoringOtherApps_(True)
-        talk(self)
+        talk(self, AI_CONTROLLER)
 
     def previewOrganization_(self, sender):
         self.app.activateIgnoringOtherApps_(True)
@@ -555,7 +722,7 @@ class Controller(F.NSObject):
 
     def verifyWorkerIsolation_(self, sender):
         self.app.activateIgnoringOtherApps_(True)
-        verify_worker_isolation()
+        verify_worker_isolation(AI_CONTROLLER.record_security_lockout)
 
     def visionStatus_(self, sender):
         self.app.activateIgnoringOtherApps_(True)
@@ -563,6 +730,8 @@ class Controller(F.NSObject):
 
     def quit_(self, sender):
         self.save_memory()
+        AI_CONTROLLER.stop()
+        stop_all_workers()
         close_worker()
         self.memory.close()
         self.vision.stop()
@@ -581,6 +750,9 @@ class Controller(F.NSObject):
 
     def tick_(self, timer):
         now = time.monotonic()
+        if now - getattr(self, "last_ai_menu_refresh", 0) > 1:
+            self.last_ai_menu_refresh = now
+            self._refresh_ai_menu()
         dt = min(now - self.last, .04)
         self.last = now
         if not self.visible:

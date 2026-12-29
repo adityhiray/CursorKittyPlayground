@@ -19,7 +19,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef CURSORKITTY_WITH_LLAMA
+#include <llama.h>
+#include <mach-o/dyld.h>
+#endif
 
 #define MAX_LINE_BYTES 16384
 #define MAX_ID_LEN 64
@@ -28,6 +35,221 @@
 #define MAX_EXT_LEN 32
 #define MAX_PATH_LEN 1024
 #define MAX_SNIPPET_LEN 4096
+
+#ifdef CURSORKITTY_WITH_LLAMA
+#define MODEL_RESOURCE_NAME "Qwen3-1.7B-Q4_K_M.gguf"
+#define MAX_INFER_CONTEXT 8192
+#define MAX_INFER_OUTPUT 4096
+
+static void json_write_escaped(FILE *fp, const char *s);
+static int json_get_string(const char *json, const char *key, char *out, size_t cap);
+static int json_get_int(const char *json, const char *key, int *out);
+
+static struct llama_model *g_model = NULL;
+static struct llama_context *g_context = NULL;
+static int g_model_threads = 0;
+static int g_model_context_tokens = 0;
+
+static double monotonic_seconds(void) {
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0.0;
+    return (double)value.tv_sec + (double)value.tv_nsec / 1000000000.0;
+}
+
+static double process_cpu_seconds(void) {
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0) return 0.0;
+    return (double)usage.ru_utime.tv_sec + (double)usage.ru_utime.tv_usec / 1000000.0 +
+           (double)usage.ru_stime.tv_sec + (double)usage.ru_stime.tv_usec / 1000000.0;
+}
+
+static int model_resource_path(char *out, size_t capacity) {
+    char executable[4096];
+    uint32_t size = (uint32_t)sizeof(executable);
+    if (_NSGetExecutablePath(executable, &size) != 0) return 0;
+    char *slash = strrchr(executable, '/');
+    if (slash == NULL) return 0;
+    *slash = '\0';
+    char candidate[8192];
+    int written = snprintf(candidate, sizeof(candidate), "%s/../Resources/%s",
+                           executable, MODEL_RESOURCE_NAME);
+    if (written <= 0 || (size_t)written >= sizeof(candidate)) return 0;
+    return realpath(candidate, out) != NULL && strlen(out) < capacity;
+}
+
+static void unload_model(void) {
+    if (g_context != NULL) llama_free(g_context);
+    if (g_model != NULL) llama_model_free(g_model);
+    g_context = NULL;
+    g_model = NULL;
+    g_model_threads = 0;
+    g_model_context_tokens = 0;
+}
+
+static int ensure_model(int threads, int context_tokens, double *load_ms) {
+    *load_ms = 0.0;
+    if (g_model != NULL && g_context != NULL && g_model_threads == threads &&
+        g_model_context_tokens == context_tokens) return 1;
+    unload_model();
+
+    char path[8192];
+    if (!model_resource_path(path, sizeof(path))) return 0;
+    double started = monotonic_seconds();
+    struct llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers = 0; /* CPU-only experimental build. */
+    model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
+    g_model = llama_model_load_from_file(path, model_params);
+    if (g_model == NULL) return 0;
+
+    struct llama_context_params context_params = llama_context_default_params();
+    context_params.n_ctx = (uint32_t)context_tokens;
+    context_params.n_batch = (uint32_t)context_tokens;
+    context_params.n_threads = threads;
+    context_params.n_threads_batch = threads;
+    g_context = llama_init_from_model(g_model, context_params);
+    if (g_context == NULL) {
+        unload_model();
+        return 0;
+    }
+    g_model_threads = threads;
+    g_model_context_tokens = context_tokens;
+    *load_ms = (monotonic_seconds() - started) * 1000.0;
+    return 1;
+}
+
+static void handle_infer(const char *req_id, const char *line) {
+    char prompt[MAX_SNIPPET_LEN + 1] = {0};
+    int threads = 0, context_tokens = 0, max_tokens = 0, gpu_layers = -1;
+    if (json_get_string(line, "prompt", prompt, sizeof(prompt)) != 1 ||
+        json_get_int(line, "cpu_threads", &threads) != 1 ||
+        json_get_int(line, "context_tokens", &context_tokens) != 1 ||
+        json_get_int(line, "max_generated_tokens", &max_tokens) != 1 ||
+        json_get_int(line, "gpu_offload_layers", &gpu_layers) != 1 ||
+        threads < 1 || threads > 16 || context_tokens < 1024 ||
+        context_tokens > MAX_INFER_CONTEXT || max_tokens < 1 || max_tokens > 512 ||
+        gpu_layers != 0) {
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Invalid CPU-only inference settings\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+
+    char formatted[MAX_SNIPPET_LEN + 768];
+    int formatted_len = snprintf(formatted, sizeof(formatted),
+        "<|im_start|>system\nYou are an offline text model. Do not claim access to files, documents, screenshots, clipboard, shell, or network, and do not change application settings. Answer the user directly and briefly. If asked to suggest a Kitty behaviour, return a proposal only; the host validates and asks for confirmation before acting.<|im_end|>\n"
+        "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", prompt);
+    if (formatted_len <= 0 || (size_t)formatted_len >= sizeof(formatted)) {
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Prompt is too large\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+
+    double load_ms = 0.0;
+    if (!ensure_model(threads, context_tokens, &load_ms)) {
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Local model resource is missing or failed to load\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+
+    /* A request is an independent conversation. Never retain KV state from
+       an earlier request in this long-lived worker. */
+    llama_memory_clear(llama_get_memory(g_context), true);
+
+    const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+    int32_t n_prompt = -llama_tokenize(vocab, formatted, formatted_len, NULL, 0, true, true);
+    if (n_prompt <= 0 || n_prompt + max_tokens > context_tokens) {
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Prompt exceeds configured context\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+    llama_token *tokens = (llama_token *)malloc((size_t)n_prompt * sizeof(*tokens));
+    if (tokens == NULL || llama_tokenize(vocab, formatted, formatted_len, tokens, n_prompt, true, true) < 0) {
+        free(tokens);
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Prompt tokenization failed\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+
+    struct llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
+    struct llama_sampler *sampler = llama_sampler_chain_init(sampler_params);
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_context);
+    if (sampler == NULL || batch == NULL) {
+        if (sampler != NULL) llama_sampler_free(sampler);
+        if (batch != NULL) llama_batch_ext_free(batch);
+        free(tokens);
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Inference initialization failed\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+    llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+
+    int valid = 1;
+    for (int32_t i = 0; i < n_prompt; i++) {
+        int32_t index = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        llama_pos position = (llama_pos)i;
+        if (index < 0 || !llama_batch_ext_set_pos(batch, index, &position) ||
+            !llama_batch_ext_set_output_logits(batch, index, i == n_prompt - 1)) {
+            valid = 0;
+            break;
+        }
+    }
+    double infer_started = monotonic_seconds();
+    double cpu_started = process_cpu_seconds();
+    if (valid && llama_process(g_context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) valid = 0;
+
+    char output[MAX_INFER_OUTPUT + 1] = {0};
+    size_t output_len = 0;
+    int generated = 0;
+    int32_t position = n_prompt;
+    while (valid && generated < max_tokens) {
+        llama_token token = llama_sampler_sample(sampler, g_context, -1);
+        if (llama_vocab_is_eog(vocab, token)) break;
+        char piece[256];
+        int32_t piece_len = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
+        if (piece_len < 0 || output_len + (size_t)piece_len > MAX_INFER_OUTPUT) {
+            valid = 0;
+            break;
+        }
+        memcpy(output + output_len, piece, (size_t)piece_len);
+        output_len += (size_t)piece_len;
+        generated++;
+
+        llama_batch_ext_clear(batch);
+        int32_t index = llama_batch_ext_add_token(batch, 0, token);
+        llama_pos token_position = (llama_pos)position++;
+        if (index < 0 || !llama_batch_ext_set_pos(batch, index, &token_position) ||
+            !llama_batch_ext_set_output_logits(batch, index, true) ||
+            llama_process(g_context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            valid = 0;
+        }
+    }
+    double infer_seconds = monotonic_seconds() - infer_started;
+    double cpu_seconds = process_cpu_seconds() - cpu_started;
+    free(tokens);
+    llama_batch_ext_free(batch);
+    llama_sampler_free(sampler);
+
+    if (!valid) {
+        fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+        fputs(",\"ok\":false,\"error\":\"Local inference failed\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+    output[output_len] = '\0';
+    double tokens_per_second = infer_seconds > 0.0 ? (double)generated / infer_seconds : 0.0;
+    double cpu_percent = infer_seconds > 0.0 ? cpu_seconds / infer_seconds * 100.0 : 0.0;
+    fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);
+    fputs(",\"ok\":true,\"text\":", stdout); json_write_escaped(stdout, output);
+    fprintf(stdout, ",\"model_loaded\":true,\"load_time_ms\":%.3f,\"inference_time_ms\":%.3f,\"prompt_tokens\":%d,\"generated_tokens\":%d,\"tokens_per_second\":%.3f,\"cpu_percent\":%.3f}\n",
+            load_ms, infer_seconds * 1000.0, n_prompt, generated, tokens_per_second, cpu_percent);
+    fflush(stdout);
+}
+#endif
 
 /* ---------- Minimal safe JSON utilities ---------- */
 
@@ -569,6 +791,9 @@ static void handle_classify(const char *req_id, const char *line) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+#ifdef CURSORKITTY_WITH_LLAMA
+    llama_backend_init();
+#endif
 
     char line[MAX_LINE_BYTES + 2];
     while (fgets(line, sizeof(line), stdin) != NULL) {
@@ -592,6 +817,10 @@ int main(void) {
             handle_self_check(req_id, line);
         } else if (strcmp(op, "classify") == 0) {
             handle_classify(req_id, line);
+#ifdef CURSORKITTY_WITH_LLAMA
+        } else if (strcmp(op, "infer") == 0) {
+            handle_infer(req_id, line);
+#endif
         } else if (strcmp(op, "ping") == 0) {
             fputs("{\"id\":", stdout);
             json_write_escaped(stdout, req_id);
@@ -602,6 +831,10 @@ int main(void) {
             json_write_escaped(stdout, req_id);
             fputs(",\"ok\":true,\"bye\":true}\n", stdout);
             fflush(stdout);
+#ifdef CURSORKITTY_WITH_LLAMA
+            unload_model();
+            llama_backend_free();
+#endif
             return 0;
         } else {
             fputs("{\"id\":", stdout);
@@ -610,5 +843,9 @@ int main(void) {
             fflush(stdout);
         }
     }
+#ifdef CURSORKITTY_WITH_LLAMA
+    unload_model();
+    llama_backend_free();
+#endif
     return 0;
 }

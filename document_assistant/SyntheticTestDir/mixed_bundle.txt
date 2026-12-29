@@ -1,0 +1,2 @@
+CURSORKITTY_SYNTHETIC_DOCUMENT_V1
+Flight DA301 boarding pass and hotel reservation check-in. Invoice #7742 bill to Acme, subtotal 400 EUR, VAT 76 EUR, total due 476 EUR.
