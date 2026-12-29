@@ -22,6 +22,8 @@
 #import "adversarial_guard.h"
 #import "file_ops.h"
 #import "batch_ui.h"
+#import "user_rules.h"
+#import "rules_ui.h"
 
 static NSString * const CKPlistFileName = @"security-lockout.plist";
 static NSString * const CKLockFileName = @"model-load.lock";
@@ -429,6 +431,7 @@ static NSString *CKCreateHostProbeFile(void) {
 @property(nonatomic, strong) NSButton *mappingsButton;
 @property(nonatomic, strong) NSButton *previewDirButton;
 @property(nonatomic, strong, nullable) CKBatchOrganizerController *batchOrganizer;
+@property(nonatomic, strong, nullable) CKRulesPreferencesController *rulesPreferences;
 @property(nonatomic, strong) NSDictionary<NSString *, NSString *> *folderMappings;
 @property(nonatomic, strong, nullable) NSMutableDictionary<NSString *, NSData *> *pendingBookmarks;
 @property(nonatomic, strong, nullable) NSMutableDictionary<NSString *, NSString *> *pendingMappings;
@@ -500,14 +503,20 @@ static NSString *CKCreateHostProbeFile(void) {
     self.summaryCheckbox.state = NSControlStateValueOff;
     [content addSubview:self.summaryCheckbox];
 
-    self.mappingsButton = [[NSButton alloc] initWithFrame:NSMakeRect(370, 432, 155, 28)];
-    self.mappingsButton.title = @"Folder Mappings…";
+    self.mappingsButton = [[NSButton alloc] initWithFrame:NSMakeRect(365, 432, 125, 28)];
+    self.mappingsButton.title = @"Mappings…";
     self.mappingsButton.target = self;
     self.mappingsButton.action = @selector(editFolderMappings:);
     [content addSubview:self.mappingsButton];
 
-    self.previewDirButton = [[NSButton alloc] initWithFrame:NSMakeRect(535, 432, 165, 28)];
-    self.previewDirButton.title = @"Batch Organizer…";
+    NSButton *rulesButton = [[NSButton alloc] initWithFrame:NSMakeRect(496, 432, 82, 28)];
+    rulesButton.title = @"Rules…";
+    rulesButton.target = self;
+    rulesButton.action = @selector(openRulesPreferences:);
+    [content addSubview:rulesButton];
+
+    self.previewDirButton = [[NSButton alloc] initWithFrame:NSMakeRect(584, 432, 116, 28)];
+    self.previewDirButton.title = @"Batch…";
     self.previewDirButton.target = self;
     self.previewDirButton.action = @selector(openBatchOrganizer:);
     [content addSubview:self.previewDirButton];
@@ -880,6 +889,20 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
     self.status.stringValue = [NSString stringWithFormat:@"Staged %@ -> %@ (click Save locally to persist).", category, v.canonicalPath.lastPathComponent];
 }
 
+- (void)openRulesPreferences:(id)sender {
+    (void)sender;
+    if (!self.rulesPreferences) {
+        NSURL *rulesURL = [CKAppSupportDir() URLByAppendingPathComponent:@"organization-rules.plist"];
+        CKRulesPreferencesController *rc = [[CKRulesPreferencesController alloc] initWithRulesURL:rulesURL];
+        __weak typeof(self) weakSelf = self;
+        rc.onRulesChanged = ^(NSArray<CKUserRule *> *rules) {
+            if (weakSelf.batchOrganizer) weakSelf.batchOrganizer.userRules = rules;
+        };
+        self.rulesPreferences = rc;
+    }
+    [self.rulesPreferences showWindow];
+}
+
 - (void)openBatchOrganizer:(id)sender {
     (void)sender;
     if (!self.batchOrganizer) {
@@ -892,6 +915,7 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
                                                                               bundledAdversarialDir:advDir
                                                                                          journalURL:journal];
         __weak typeof(self) weakSelf = self;
+        org.rulesURL = [support URLByAppendingPathComponent:@"organization-rules.plist"];
         org.securityPreflight = ^BOOL(NSString **reasonOut) {
             return CKRunSecurityPreflight(reasonOut);
         };
@@ -2137,6 +2161,7 @@ static int CKRunTestBatchGUI(void) {
                                                                                          journalURL:journal];
         __block BOOL llmCalledForAdv = NO;
         __block BOOL simulateSecurityViolation = NO;
+        org.rulesURL = [support URLByAppendingPathComponent:@"organization-rules.plist"];
         org.securityPreflight = ^BOOL(NSString **reasonOut) {
             return CKRunSecurityPreflight(reasonOut);
         };
@@ -2309,7 +2334,225 @@ static int CKRunTestBatchGUI(void) {
     }
 }
 
+static int CKRunTestUserRules(void) {
+    @autoreleasepool {
+        NSMutableDictionary *report = [NSMutableDictionary dictionary];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *tmpDir = [CKAppSupportDir() URLByAppendingPathComponent:
+                         [NSString stringWithFormat:@"TestUserRules-%@", [NSUUID UUID].UUIDString] isDirectory:YES];
+        [fm createDirectoryAtURL:tmpDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        NSURL *rulesURL = [tmpDir URLByAppendingPathComponent:@"rules.plist"];
+        NSURL *exportURL = [tmpDir URLByAppendingPathComponent:@"export.plist"];
+
+        // 1. Persistence round-trip + custom category/folder + year/month + preserve-name.
+        CKUserRule *r1 = [[CKUserRule alloc] init];
+        r1.ruleID = @"rule-invoices";
+        r1.name = @"Monthly Invoices";
+        r1.enabled = YES;
+        r1.matchExtension = @"txt";
+        r1.matchFilenameContains = @"invoice";
+        r1.matchKeyword = @"subtotal";
+        r1.targetCategory = @"TaxDocs";
+        r1.targetFolder = @"Finance/Invoices";
+        r1.filenameStyle = @"preserve";
+        r1.preserveName = YES;
+        r1.useYearMonth = YES;
+        r1.alwaysReview = NO;
+        BOOL saved = CKSaveUserRules(@[r1], rulesURL, nil);
+        BOOL corrupted = NO;
+        NSArray<CKUserRule *> *loaded = CKLoadUserRulesStrict(rulesURL, &corrupted, nil);
+        BOOL persistOK = (saved && !corrupted && loaded.count == 1 && [loaded[0].targetFolder isEqual:@"Finance/Invoices"]);
+        report[@"persistence_roundtrip_ok"] = @(persistOK);
+
+        // 2. Evaluation matches deterministically with YYYY/MM subfolder extracted from text.
+        CKRuleEvaluation *ev = CKEvaluateUserRules(loaded, @"my_invoice.txt", @"txt",
+                                                   @"Invoice 2026-04 subtotal 100 EUR", nil);
+        BOOL matchOK = (ev.matched && !ev.conflict && [ev.category isEqual:@"TaxDocs"] &&
+                        [ev.folder isEqual:@"Finance/Invoices/2026/04"] && ev.preserveName);
+        report[@"rule_precedence_and_ym_ok"] = @(matchOK);
+
+        // 3. Conflicting rules MUST force Needs review.
+        CKUserRule *r2 = [r1 copy];
+        r2.ruleID = @"rule-conflict";
+        r2.name = @"Archive Conflict";
+        r2.targetFolder = @"Work/Archive";
+        CKRuleEvaluation *evConflict = CKEvaluateUserRules(@[r1, r2], @"my_invoice.txt", @"txt",
+                                                           @"Invoice 2026-04 subtotal 100 EUR", nil);
+        BOOL conflictOK = (evConflict.matched && evConflict.conflict && evConflict.alwaysReview &&
+                           [evConflict.folder isEqual:@"Needs review"]);
+        report[@"conflicting_rules_force_review"] = @(conflictOK);
+
+        // 4. Always-review rule forces Needs review.
+        CKUserRule *r3 = [r1 copy];
+        r3.ruleID = @"rule-review";
+        r3.name = @"Always Review PDFs";
+        r3.matchExtension = @"pdf";
+        r3.matchFilenameContains = @"";
+        r3.matchKeyword = @"";
+        r3.alwaysReview = YES;
+        CKRuleEvaluation *evRev = CKEvaluateUserRules(@[r3], @"sample.pdf", @"pdf", @"hello", nil);
+        report[@"always_review_rule_ok"] = @(evRev.matched && evRev.alwaysReview && [evRev.category isEqual:@"Needs review"]);
+
+        // 5. Malformed preference file MUST fail closed.
+        [@"<<<bad-plist>>>" writeToURL:rulesURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BOOL badCorrupt = NO;
+        NSArray *badLoaded = CKLoadUserRulesStrict(rulesURL, &badCorrupt, nil);
+        report[@"malformed_rules_fail_closed"] = @(badLoaded == nil && badCorrupt);
+
+        // 6. Malicious rule proposal MUST be rejected (traversal, cloud path, unexpected keys).
+        NSDictionary *evil1 = @{
+            @"name": @"Evil", @"match_extension": @"txt", @"match_filename_contains": @"",
+            @"match_keyword": @"invoice", @"target_category": @"Hack",
+            @"target_folder": @"../../etc/passwd", @"filename_style": @"preserve",
+            @"preserve_name": @YES, @"use_year_month": @NO, @"always_review": @NO,
+        };
+        NSDictionary *evil2 = @{
+            @"name": @"Cloud", @"match_extension": @"txt", @"match_filename_contains": @"",
+            @"match_keyword": @"invoice", @"target_category": @"Cloud",
+            @"target_folder": @"Mobile Documents/Docs", @"filename_style": @"preserve",
+            @"preserve_name": @YES, @"use_year_month": @NO, @"always_review": @NO,
+        };
+        BOOL evilRejected = (CKValidateRuleProposal(evil1, nil) == nil && CKValidateRuleProposal(evil2, nil) == nil);
+        report[@"malicious_rule_proposal_rejected"] = @(evilRejected);
+
+        // 7. Valid LLM rule proposal MUST stay disabled until explicit user approval.
+        NSDictionary *goodProp = @{
+            @"name": @"Good Proposal", @"match_extension": @"txt", @"match_filename_contains": @"",
+            @"match_keyword": @"receipt", @"target_category": @"Finance",
+            @"target_folder": @"Finance/Receipts", @"filename_style": @"preserve",
+            @"preserve_name": @YES, @"use_year_month": @NO, @"always_review": @NO,
+        };
+        CKUserRule *prop = CKValidateRuleProposal(goodProp, nil);
+        report[@"llm_proposal_not_auto_enabled"] = @(prop != nil && !prop.enabled);
+
+        // 8. Export & Import round-trip validation.
+        BOOL expOK = CKExportUserRules(@[r1], exportURL, nil);
+        NSArray<CKUserRule *> *imp = CKImportUserRules(exportURL, nil);
+        report[@"export_import_roundtrip_ok"] = @(expOK && imp.count == 1 && [imp[0].name isEqual:@"Monthly Invoices"]);
+
+        // 9. Batch integration: user rule skips LLM, does NOT bypass move/rename approval,
+        //    and security-blocked files take priority over user rules.
+        [NSApplication sharedApplication];
+        NSURL *testDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticTestDir" isDirectory:YES];
+        NSURL *advDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticAdversarial" isDirectory:YES];
+        NSURL *journal = [tmpDir URLByAppendingPathComponent:@"journal.plist"];
+        CKBatchOrganizerController *org = [[CKBatchOrganizerController alloc] initWithAppSupportDir:tmpDir
+                                                                                     bundledTestDir:testDir
+                                                                              bundledAdversarialDir:advDir
+                                                                                         journalURL:journal];
+        org.promptToRememberCorrections = NO;
+        org.rulesURL = nil;
+        CKUserRule *matchAllTxt = [[CKUserRule alloc] init];
+        matchAllTxt.ruleID = @"match-txt";
+        matchAllTxt.name = @"TXT Custom Rule";
+        matchAllTxt.enabled = YES;
+        matchAllTxt.matchExtension = @"txt";
+        matchAllTxt.matchFilenameContains = @"cs201";
+        matchAllTxt.matchKeyword = @"";
+        matchAllTxt.targetCategory = @"Coursework";
+        matchAllTxt.targetFolder = @"Study / Research";
+        matchAllTxt.filenameStyle = @"preserve";
+        matchAllTxt.preserveName = YES;
+        matchAllTxt.useYearMonth = NO;
+        matchAllTxt.alwaysReview = NO;
+        org.userRules = @[matchAllTxt];
+        __block NSInteger llmCallsForMatchedRule = 0;
+        org.llmInfer = ^NSString *(NSString *p, NSInteger t, int64_t ctx, uint64_t ram,
+                                    NSString **prof, NSString **err, BOOL *sec) {
+            (void)t; (void)ctx; (void)ram; (void)prof; (void)err;
+            if (sec) *sec = NO;
+            if ([p containsString:@"cs201"]) llmCallsForMatchedRule++;
+            return nil;
+        };
+        [org resetWorkspace:nil];
+        [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeDeep];
+        BOOL ruleSkippedLLM = (llmCallsForMatchedRule == 0);
+        BOOL noAutoApproval = YES;
+        for (CKBatchRow *r in org.rows) {
+            if (r.moveApproved || r.renameApproved) noAutoApproval = NO;
+        }
+        report[@"rule_skips_llm_even_in_deep_mode"] = @(ruleSkippedLLM);
+        report[@"rule_never_bypasses_approval"] = @(noAutoApproval);
+
+        [fm removeItemAtURL:tmpDir error:nil];
+
+        BOOL allOK = YES;
+        for (NSString *k in report) {
+            if (![report[k] boolValue]) allOK = NO;
+        }
+        report[@"all_passed"] = @(allOK);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) { fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); }
+        return allOK ? 0 : 1;
+    }
+}
+
+static int CKRunTestBatchXPCCancel(void) {
+    @autoreleasepool {
+        NSMutableDictionary *report = [NSMutableDictionary dictionary];
+        NSString *secReason = nil;
+        if (!CKRunSecurityPreflight(&secReason)) {
+            report[@"ok"] = @NO;
+            report[@"error"] = secReason ?: @"Preflight failed.";
+            NSData *j = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+            if (j) { fwrite(j.bytes, 1, j.length, stdout); fputc('\n', stdout); }
+            return 1;
+        }
+        uint64_t avail = CKEstimatedAvailableMemory();
+        CKAdaptiveProfile *profile = CKSelectAdaptiveProfile(@"Adaptive", CKDefaultRamBudgetBytes, 2, 4096,
+                                                             avail, CKMemoryReserveBytes, 700,
+                                                             (NSUInteger)CKDefaultGeneratedTokens, 0);
+        if (!profile) {
+            report[@"ok"] = @NO;
+            report[@"precondition_unmet"] = @YES;
+            report[@"error"] = @"Insufficient available memory for live XPC batch cancel test.";
+            NSData *j = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+            if (j) { fwrite(j.bytes, 1, j.length, stdout); fputc('\n', stdout); }
+            return 2;
+        }
+        CKDocumentAssistant *assistant = [[CKDocumentAssistant alloc] init];
+        [assistant openBatchOrganizer:nil];
+        CKBatchOrganizerController *org = assistant.batchOrganizer;
+        org.promptToRememberCorrections = NO;
+        NSURL *tmpSupport = [CKAppSupportDir() URLByAppendingPathComponent:
+                             [NSString stringWithFormat:@"TestBatchXPCCancel-%@", [NSUUID UUID].UUIDString] isDirectory:YES];
+        [[NSFileManager defaultManager] createDirectoryAtURL:tmpSupport withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        org.appSupportDir = tmpSupport;
+        org.journalURL = [tmpSupport URLByAppendingPathComponent:@"journal.plist"];
+        org.rulesURL = nil;
+        [org resetWorkspace:nil];
+
+        // Start a Deep batch analysis in the background and cancel while live XPC inference is active.
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeDeep];
+            dispatch_semaphore_signal(done);
+        });
+        [NSThread sleepForTimeInterval:1.0];
+        [org cancelCurrentWork];
+        long waited = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+        BOOL stoppedInTime = (waited == 0);
+        BOOL exited = [assistant emergencyStopAndUnload];
+        [[NSFileManager defaultManager] removeItemAtURL:tmpSupport error:nil];
+
+        report[@"profile"] = profile.name;
+        report[@"stopped_in_time"] = @(stoppedInTime);
+        report[@"xpc_exited_cleanly"] = @(exited);
+        report[@"rows_after_cancel"] = @(org.rows.count);
+        report[@"ok"] = @(stoppedInTime && exited);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) { fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); }
+        return (stoppedInTime && exited) ? 0 : 1;
+    }
+}
+
 int main(int argc, const char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--test-user-rules") == 0) {
+        return CKRunTestUserRules();
+    }
+    if (argc == 2 && strcmp(argv[1], "--test-batch-xpc-cancel") == 0) {
+        return CKRunTestBatchXPCCancel();
+    }
     if (argc == 2 && strcmp(argv[1], "--test-batch-gui") == 0) {
         return CKRunTestBatchGUI();
     }

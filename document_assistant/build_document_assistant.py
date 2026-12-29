@@ -116,6 +116,8 @@ def build():
         SOURCE / "folder_mapping.m",
         SOURCE / "adversarial_guard.m",
         SOURCE / "file_ops.m",
+        SOURCE / "user_rules.m",
+        SOURCE / "rules_ui.m",
         SOURCE / "batch_ui.m",
         "-o", app_macos / "CursorKittyDocumentAssistant",
     ])

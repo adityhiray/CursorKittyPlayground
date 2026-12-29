@@ -57,6 +57,8 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
         _bundledAdversarialDir = bundledAdversarialDir;
         _journalURL = journalURL;
         _rows = [NSMutableArray array];
+        _userRules = @[];
+        _promptToRememberCorrections = YES;
         [self buildWindow];
     }
     return self;
@@ -505,6 +507,50 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             continue;
         }
 
+        // Load user rules strictly if rulesURL is configured (never fail silently on corruption).
+        NSArray<CKUserRule *> *activeRules = self.userRules ?: @[];
+        if (self.rulesURL) {
+            BOOL rulesCorrupt = NO;
+            NSString *rulesErr = nil;
+            NSArray<CKUserRule *> *loadedRules = CKLoadUserRulesStrict(self.rulesURL, &rulesCorrupt, &rulesErr);
+            if (!loadedRules || rulesCorrupt) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.statusLabel.stringValue = [NSString stringWithFormat:@"Organization rules corrupted (fail-closed): %@", rulesErr ?: @"unreadable"];
+                });
+                activeRules = @[];
+            } else {
+                activeRules = loadedRules;
+                self.userRules = loadedRules;
+            }
+        }
+
+        // Evaluate explicit user rules BEFORE activating the LLM.
+        // Security blocks already returned above, so security always takes priority.
+        CKRuleEvaluation *ruleEval = CKEvaluateUserRules(activeRules, name, ext, text ?: @"", nil);
+        if (ruleEval.matched) {
+            row.category = ruleEval.category ?: @"Needs review";
+            row.destinationFolderName = ruleEval.folder ?: @"Needs review";
+            if (ruleEval.conflict || ruleEval.alwaysReview) {
+                row.suggestedFilename = name;
+                row.renameSuggested = NO;
+                row.reviewBlocked = YES;
+                row.statusText = @"Needs review";
+                row.explanation = ruleEval.explanation;
+            } else {
+                NSString *styled = ruleEval.preserveName
+                    ? name
+                    : CKFormatFilenameWithStyle(name, ext, ruleEval.filenameStyle, nil);
+                row.suggestedFilename = styled;
+                row.renameSuggested = ![styled.lowercaseString isEqual:name.lowercaseString];
+                row.reviewBlocked = NO;
+                row.statusText = @"Ready (rule)";
+                row.explanation = ruleEval.explanation;
+            }
+            row.llmUsed = NO;
+            [newRows addObject:row];
+            continue;
+        }
+
         CKSignalAnalysis *sig = CKAnalyzeSignals(name, text ?: @"");
         BOOL wantsLLM = CKShouldInvokeLLM(sig, mode, NO);
         NSString *rawLLM = nil;
@@ -871,6 +917,47 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
     }
     [self recomputeConflicts];
     [self.tableView reloadData];
+    if (self.promptToRememberCorrections && self.rulesURL && !r.reviewBlocked) {
+        [self maybeOfferRememberRuleForRow:r destination:choice];
+    }
+}
+
+- (void)maybeOfferRememberRuleForRow:(CKBatchRow *)r destination:(NSString *)dest {
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = @"Remember this organization preference?";
+    a.informativeText = [NSString stringWithFormat:
+        @"You changed the destination for '%@' (.%@) to '%@'.\nApply only to this file, or save an explicit local rule for .%@ files matching '%@'?",
+        r.originalFilename, r.sourceExtension, dest, r.sourceExtension,
+        r.originalFilename.stringByDeletingPathExtension ?: r.originalFilename];
+    [a addButtonWithTitle:@"Apply only to this file"];
+    [a addButtonWithTitle:@"Save as local rule"];
+    if ([a runModal] != NSAlertSecondButtonReturn) return;
+    CKUserRule *rule = [[CKUserRule alloc] init];
+    rule.ruleID = [NSUUID UUID].UUIDString;
+    rule.name = [NSString stringWithFormat:@"%@ -> %@", r.sourceExtension.uppercaseString ?: @"DOC", dest];
+    rule.enabled = YES;
+    rule.matchExtension = r.sourceExtension ?: @"";
+    rule.matchFilenameContains = r.originalFilename.stringByDeletingPathExtension ?: @"";
+    rule.matchKeyword = @"";
+    rule.targetCategory = r.category.length > 0 ? r.category : @"Custom";
+    rule.targetFolder = dest;
+    rule.filenameStyle = @"preserve";
+    rule.preserveName = YES;
+    rule.useYearMonth = NO;
+    rule.alwaysReview = NO;
+    NSString *err = nil;
+    if (!CKValidateRule(rule, &err)) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Rule not saved: %@", err ?: @"invalid"];
+        return;
+    }
+    NSMutableArray *all = [(self.userRules ?: @[]) mutableCopy];
+    [all addObject:rule];
+    if (CKSaveUserRules(all, self.rulesURL, &err)) {
+        self.userRules = all;
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Saved explicit rule '%@'.", rule.name];
+    } else {
+        self.statusLabel.stringValue = err ?: @"Could not save rule.";
+    }
 }
 
 - (void)rowFilenameEdited:(NSTextField *)sender {
