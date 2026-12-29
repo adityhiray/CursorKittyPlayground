@@ -43,7 +43,8 @@ NSArray<NSDictionary *> * _Nullable CKLoadOperationJournalStrict(NSURL *journalU
                                                                  BOOL * _Nullable corruptedOut,
                                                                  NSString * _Nullable * _Nullable errorOut);
 NSUInteger CKRecoverInterruptedJournal(NSURL *journalURL);
-NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL * _Nullable workspaceRoot);
+NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL *workspaceRoot);
+BOOL CKJournalHasUnresolvedTransactions(NSURL *journalURL);
 CKOperationResult *CKUndoLastOperation(NSURL *workspaceRoot, NSURL *journalURL);
 NSArray<CKOperationResult *> *CKUndoLastBatch(NSURL *workspaceRoot, NSURL *journalURL);
 

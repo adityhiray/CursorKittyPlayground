@@ -376,6 +376,24 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
         targets = urls;
     }
 
+    // Load user rules strictly ONCE before analysis (fail closed on corruption).
+    NSArray<CKUserRule *> *activeRules = self.userRules ?: @[];
+    if (self.rulesURL) {
+        BOOL rulesCorrupt = NO;
+        NSString *rulesErr = nil;
+        NSArray<CKUserRule *> *loadedRules = CKLoadUserRulesStrict(self.rulesURL, &rulesCorrupt, &rulesErr);
+        if (!loadedRules || rulesCorrupt) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.rows removeAllObjects];
+                self.statusLabel.stringValue = [NSString stringWithFormat:@"Aborted — organization rules corrupted (fail-closed): %@", rulesErr ?: @"unreadable"];
+                [self.tableView reloadData];
+            });
+            return;
+        }
+        activeRules = loadedRules;
+        self.userRules = loadedRules;
+    }
+
     NSMutableArray<CKBatchRow *> *newRows = [NSMutableArray array];
     NSUInteger total = targets.count;
     for (NSUInteger i = 0; i < total; i++) {
@@ -401,27 +419,18 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             continue;
         }
 
-        // 2. Open with O_NOFOLLOW and check regular file + size limit BEFORE reading or hashing.
-        int fd = open(url.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
-        if (fd < 0) continue;
-        struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            close(fd);
-            continue;
-        }
+        // 2. Single immutable byte-buffer intake (O_NOFOLLOW, rejects hardlinks, non-regular, oversized, identity change).
+        NSString *intakeErr = nil;
+        CKDocumentIntake *intake = CKReadImmutableDocumentBuffer(url, CKMaxDocumentBytes, &intakeErr);
         CKBatchRow *row = [[CKBatchRow alloc] init];
         row.opID = [NSUUID UUID].UUIDString;
         row.originalPath = url.path;
         row.originalFilename = name;
         row.sourceExtension = ext;
-        row.sourceSize = (uint64_t)st.st_size;
-        row.sourceInode = (uint64_t)st.st_ino;
-        row.sourceSHA256 = @"";
         row.moveApproved = NO;   // Explicit approval always required.
         row.renameApproved = NO; // Separate explicit approval required.
 
-        if (st.st_size <= 0 || (uint64_t)st.st_size > CKMaxDocumentBytes) {
-            close(fd);
+        if (!intake) {
             row.category = @"Needs security review";
             row.destinationFolderName = @"Needs security review";
             row.suggestedFilename = name;
@@ -429,39 +438,16 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             row.securityBlocked = YES;
             row.reviewBlocked = YES;
             row.statusText = @"Needs security review";
-            row.explanation = @"Refused before reading: file is empty or exceeds 64 KiB limit.";
+            row.explanation = [NSString stringWithFormat:@"Refused at intake: %@", intakeErr ?: @"invalid file"];
             [newRows addObject:row];
             continue;
         }
+        NSData *rawBuf = intake.rawData;
+        row.sourceSize = intake.fileSize;
+        row.sourceInode = intake.inode;
+        row.sourceSHA256 = intake.sha256;
 
-        // 3. Single bounded read from the already-opened descriptor; hash those exact bytes.
-        NSMutableData *rawBuf = [NSMutableData dataWithCapacity:(NSUInteger)st.st_size];
-        uint8_t chunk[8192];
-        ssize_t nread = 0;
-        BOOL overflow = NO;
-        while ((nread = read(fd, chunk, sizeof(chunk))) > 0) {
-            if (rawBuf.length + (NSUInteger)nread > CKMaxDocumentBytes) {
-                overflow = YES;
-                break;
-            }
-            [rawBuf appendBytes:chunk length:(NSUInteger)nread];
-        }
-        close(fd);
-        if (overflow || nread < 0 || rawBuf.length == 0) {
-            row.category = @"Needs security review";
-            row.destinationFolderName = @"Needs security review";
-            row.suggestedFilename = name;
-            row.renameSuggested = NO;
-            row.securityBlocked = YES;
-            row.reviewBlocked = YES;
-            row.statusText = @"Needs security review";
-            row.explanation = @"Refused: bounded read failed or file grew past 64 KiB during intake.";
-            [newRows addObject:row];
-            continue;
-        }
-        row.sourceSHA256 = CKSHA256OfData(rawBuf) ?: @"";
-
-        // 4. Inspect bounded raw bytes BEFORE parsing.
+        // 3. Inspect bounded raw bytes BEFORE parsing.
         CKAdversarialReport *rawAdv = CKInspectAdversarialInput(name, ext, nil, rawBuf);
         if (rawAdv.suspicious) {
             row.category = @"Needs security review";
@@ -476,9 +462,9 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             continue;
         }
 
-        // 5. Extract text with bounded parser, inspect extracted text, and verify synthetic provenance.
+        // 4. Extract text directly from the SAME immutable buffer (never reopens path).
         NSString *extractErr = nil;
-        NSString *text = CKExtractSyntheticDocumentText(url, CKMaxDocumentBytes, &extractErr);
+        NSString *text = CKExtractTextFromBuffer(rawBuf, ext, CKMaxDocumentBytes, &extractErr);
         CKAdversarialReport *adv = CKInspectAdversarialInput(name, ext, text, rawBuf);
 
         if (adv.suspicious || (text == nil && extractErr != nil)) {
@@ -494,7 +480,23 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             [newRows addObject:row];
             continue;
         }
-        if (!text || ![text containsString:@"CURSORKITTY_SYNTHETIC_DOCUMENT_V1"]) {
+
+        // 5. Verify trusted synthetic fixture provenance via SHA-256 manifest (when configured)
+        //    plus baseline marker check.
+        if (self.manifestVerifier) {
+            if (!self.manifestVerifier(name, intake.sha256)) {
+                row.category = @"Needs security review";
+                row.destinationFolderName = @"Needs security review";
+                row.suggestedFilename = name;
+                row.renameSuggested = NO;
+                row.securityBlocked = YES;
+                row.reviewBlocked = YES;
+                row.statusText = @"Needs security review";
+                row.explanation = @"Refused: SHA-256 does not match signed synthetic fixture manifest.";
+                [newRows addObject:row];
+                continue;
+            }
+        } else if (!text || ![text containsString:@"CURSORKITTY_SYNTHETIC_DOCUMENT_V1"]) {
             row.category = @"Needs security review";
             row.destinationFolderName = @"Needs security review";
             row.suggestedFilename = name;
@@ -502,26 +504,9 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             row.securityBlocked = YES;
             row.reviewBlocked = YES;
             row.statusText = @"Needs security review";
-            row.explanation = @"Refused: missing synthetic fixture provenance marker.";
+            row.explanation = @"Refused: missing synthetic fixture provenance.";
             [newRows addObject:row];
             continue;
-        }
-
-        // Load user rules strictly if rulesURL is configured (never fail silently on corruption).
-        NSArray<CKUserRule *> *activeRules = self.userRules ?: @[];
-        if (self.rulesURL) {
-            BOOL rulesCorrupt = NO;
-            NSString *rulesErr = nil;
-            NSArray<CKUserRule *> *loadedRules = CKLoadUserRulesStrict(self.rulesURL, &rulesCorrupt, &rulesErr);
-            if (!loadedRules || rulesCorrupt) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    self.statusLabel.stringValue = [NSString stringWithFormat:@"Organization rules corrupted (fail-closed): %@", rulesErr ?: @"unreadable"];
-                });
-                activeRules = @[];
-            } else {
-                activeRules = loadedRules;
-                self.userRules = loadedRules;
-            }
         }
 
         // Evaluate explicit user rules BEFORE activating the LLM.
@@ -559,6 +544,7 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
         BOOL secViolation = NO;
         if (wantsLLM && self.llmInfer) {
             NSString *prompt = CKBuildHybridPrompt(name, text ?: @"", sig);
+            if (self.onInferenceStarted) self.onInferenceStarted();
             rawLLM = self.llmInfer(prompt, [self selectedCPUThreads], [self selectedMaxContext],
                                    [self selectedRamBudgetBytes], &profileUsed, &llmErr, &secViolation);
             if (secViolation) {
@@ -574,10 +560,13 @@ static BOOL CKBatchSafeBasename(NSString *name, NSString *ext) {
             BOOL cancelledNow = NO;
             @synchronized (self) { cancelledNow = self.cancelled; }
             if (cancelledNow) {
+                [newRows removeAllObjects];
+                self.rows = newRows;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     self.statusLabel.stringValue = @"Analysis cancelled; no files were modified.";
+                    [self.tableView reloadData];
                 });
-                break;
+                return;
             }
             row.llmUsed = (rawLLM.length > 0);
         }

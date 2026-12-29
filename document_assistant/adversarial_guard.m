@@ -198,6 +198,9 @@ CKAdversarialReport *CKInspectAdversarialInput(NSString *filename,
         if (CKDataContainsASCII(rawFileData, "/URI ")) {
             [findings addObject:@"pdf_external_uri"];
         }
+        if (CKDataContainsASCII(rawFileData, "/RichMedia") || CKDataContainsASCII(rawFileData, "/XFA")) {
+            [findings addObject:@"pdf_active_media_or_xfa"];
+        }
     }
 
     // 6. Raw file structure checks for DOCX macros / embedded active / external links.
@@ -207,6 +210,9 @@ CKAdversarialReport *CKInspectAdversarialInput(NSString *filename,
         }
         if (CKDataContainsASCII(rawFileData, "activeX") || CKDataContainsASCII(rawFileData, "oleObject")) {
             [findings addObject:@"docx_embedded_object"];
+        }
+        if (CKDataContainsASCII(rawFileData, "word/comments.xml")) {
+            [findings addObject:@"docx_hidden_comments"];
         }
     }
 

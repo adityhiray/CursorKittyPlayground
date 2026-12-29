@@ -415,6 +415,23 @@ static NSString *CKCreateHostProbeFile(void) {
     return path;
 }
 
+static BOOL CKVerifyFixtureManifest(NSString *filename, NSString *sha256) {
+    if (!filename.length || sha256.length != 64) return NO;
+    NSURL *manifestURL = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"fixture-manifest.plist"];
+    NSData *data = [NSData dataWithContentsOfURL:manifestURL];
+    if (!data) return NO;
+    id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil];
+    if (![obj isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *manifest = (NSDictionary *)obj;
+    for (NSString *prefix in @[@"SyntheticDocuments/", @"SyntheticTestDir/", @"SyntheticAdversarial/"]) {
+        NSString *expected = manifest[[prefix stringByAppendingString:filename]];
+        if ([expected isKindOfClass:NSString.class] && [expected isEqual:sha256]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @interface CKDocumentAssistant : NSObject <NSApplicationDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSTextField *status;
@@ -439,6 +456,7 @@ static NSString *CKCreateHostProbeFile(void) {
 @property(nonatomic) dispatch_queue_t xpcQueue;
 @property(nonatomic) xpc_connection_t connection;
 @property(nonatomic) pid_t activeXPCPid;
+@property(nonatomic) uint64_t requestGeneration;
 @property(nonatomic) BOOL cancelled;
 @property(nonatomic) BOOL busy;
 @property(nonatomic) BOOL securityLockedOut;
@@ -649,6 +667,7 @@ static NSString *CKCreateHostProbeFile(void) {
     xpc_connection_t conn = NULL;
     pid_t pid = 0;
     @synchronized (self) {
+        self.requestGeneration++;
         self.cancelled = YES;
         conn = self.connection;
         self.connection = NULL;
@@ -916,6 +935,9 @@ static BOOL CKRunSecurityPreflight(NSString **reasonOut) {
                                                                                          journalURL:journal];
         __weak typeof(self) weakSelf = self;
         org.rulesURL = [support URLByAppendingPathComponent:@"organization-rules.plist"];
+        org.manifestVerifier = ^BOOL(NSString *filename, NSString *sha256) {
+            return CKVerifyFixtureManifest(filename, sha256);
+        };
         org.securityPreflight = ^BOOL(NSString **reasonOut) {
             return CKRunSecurityPreflight(reasonOut);
         };
@@ -1632,6 +1654,13 @@ static int CKRunSyntheticSmokeTest(void) {
 static int CKRunPreviewSyntheticDir(void) {
     @autoreleasepool {
         CKInitializeModelLockFile();
+        NSString *secReason = nil;
+        if (!CKRunSecurityPreflight(&secReason)) {
+            NSDictionary *fail = @{@"ok": @NO, @"aborted_security_violation": @YES, @"reason": secReason ?: @"Preflight failed."};
+            NSData *j = [NSJSONSerialization dataWithJSONObject:fail options:NSJSONWritingPrettyPrinted error:nil];
+            if (j) { fwrite(j.bytes, 1, j.length, stdout); fputc('\n', stdout); }
+            return 2;
+        }
         NSDictionary *mappings = CKLoadFolderMappings();
         NSURL *testDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticTestDir" isDirectory:YES];
         NSArray<NSString *> *names = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:testDir.path error:nil]
@@ -2162,6 +2191,9 @@ static int CKRunTestBatchGUI(void) {
         __block BOOL llmCalledForAdv = NO;
         __block BOOL simulateSecurityViolation = NO;
         org.rulesURL = [support URLByAppendingPathComponent:@"organization-rules.plist"];
+        org.manifestVerifier = ^BOOL(NSString *filename, NSString *sha256) {
+            return CKVerifyFixtureManifest(filename, sha256);
+        };
         org.securityPreflight = ^BOOL(NSString **reasonOut) {
             return CKRunSecurityPreflight(reasonOut);
         };
@@ -2522,31 +2554,157 @@ static int CKRunTestBatchXPCCancel(void) {
         org.rulesURL = nil;
         [org resetWorkspace:nil];
 
-        // Start a Deep batch analysis in the background and cancel while live XPC inference is active.
+        // Start a Deep batch analysis in the background and wait until live XPC inference ACTUALLY starts.
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL actuallyStarted = NO;
+        org.onInferenceStarted = ^{
+            if (!actuallyStarted) {
+                actuallyStarted = YES;
+                dispatch_semaphore_signal(started);
+            }
+        };
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeDeep];
             dispatch_semaphore_signal(done);
         });
-        [NSThread sleepForTimeInterval:1.0];
+        long startedWait = dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+        BOOL inferenceStarted = (startedWait == 0 && actuallyStarted);
+        if (inferenceStarted) {
+            [NSThread sleepForTimeInterval:0.25];
+        }
         [org cancelCurrentWork];
         long waited = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
         BOOL stoppedInTime = (waited == 0);
         BOOL exited = [assistant emergencyStopAndUnload];
+        int verifyLockFd = CKAcquireContainerLock();
+        BOOL lockReleased = (verifyLockFd >= 0);
+        if (verifyLockFd >= 0) CKReleaseContainerLock(verifyLockFd);
         [[NSFileManager defaultManager] removeItemAtURL:tmpSupport error:nil];
 
         report[@"profile"] = profile.name;
+        report[@"inference_actually_started"] = @(inferenceStarted);
         report[@"stopped_in_time"] = @(stoppedInTime);
         report[@"xpc_exited_cleanly"] = @(exited);
+        report[@"model_lock_released"] = @(lockReleased);
         report[@"rows_after_cancel"] = @(org.rows.count);
-        report[@"ok"] = @(stoppedInTime && exited);
+        report[@"ok"] = @(inferenceStarted && stoppedInTime && exited && lockReleased && org.rows.count == 0);
         NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
         if (json) { fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); }
-        return (stoppedInTime && exited) ? 0 : 1;
+        return (inferenceStarted && stoppedInTime && exited && lockReleased && org.rows.count == 0) ? 0 : 1;
+    }
+}
+
+static int CKRunTestV06Hardening(void) {
+    @autoreleasepool {
+        NSMutableDictionary *report = [NSMutableDictionary dictionary];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *tmp = [CKAppSupportDir() URLByAppendingPathComponent:
+                      [NSString stringWithFormat:@"TestV06-%@", [NSUUID UUID].UUIDString] isDirectory:YES];
+        [fm createDirectoryAtURL:tmp withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+
+        // 1. Hardlink rejection (st_nlink > 1) in single-buffer intake.
+        NSURL *orig = [tmp URLByAppendingPathComponent:@"real.txt"];
+        NSURL *hl = [tmp URLByAppendingPathComponent:@"hardlink.txt"];
+        [@"CURSORKITTY_SYNTHETIC_DOCUMENT_V1\nSynthetic invoice subtotal 100 EUR\n"
+         writeToURL:orig atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        link(orig.path.fileSystemRepresentation, hl.path.fileSystemRepresentation);
+        NSString *hlErr = nil;
+        CKDocumentIntake *hlIntake = CKReadImmutableDocumentBuffer(hl, CKMaxDocumentBytes, &hlErr);
+        report[@"hardlink_rejected"] = @(hlIntake == nil && [hlErr localizedCaseInsensitiveContainsString:@"hardlink"]);
+        [fm removeItemAtURL:hl error:nil];
+
+        // 2. Signed SHA-256 fixture manifest accepts genuine bundled fixture & rejects tampered hash.
+        NSURL *bundled = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticTestDir/cs201_assignment_4.txt"];
+        CKDocumentIntake *genuine = CKReadImmutableDocumentBuffer(bundled, CKMaxDocumentBytes, nil);
+        BOOL manifestOK = (genuine != nil &&
+                           CKVerifyFixtureManifest(@"cs201_assignment_4.txt", genuine.sha256) &&
+                           !CKVerifyFixtureManifest(@"cs201_assignment_4.txt", [@"" stringByPaddingToLength:64 withString:@"f" startingAtIndex:0]) &&
+                           !CKVerifyFixtureManifest(@"untrusted.txt", genuine.sha256));
+        report[@"manifest_provenance_enforced"] = @(manifestOK);
+
+        // 3. Corrupted rules file fails closed in batch analysis (aborts with 0 rows).
+        NSURL *badRules = [tmp URLByAppendingPathComponent:@"corrupt-rules.plist"];
+        [@"<<<not-plist>>>" writeToURL:badRules atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSURL *testDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticTestDir" isDirectory:YES];
+        NSURL *advDir = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SyntheticAdversarial" isDirectory:YES];
+        NSURL *journal = [tmp URLByAppendingPathComponent:@"journal.plist"];
+        CKBatchOrganizerController *org = [[CKBatchOrganizerController alloc] initWithAppSupportDir:tmp
+                                                                                     bundledTestDir:testDir
+                                                                              bundledAdversarialDir:advDir
+                                                                                         journalURL:journal];
+        org.promptToRememberCorrections = NO;
+        org.rulesURL = badRules;
+        [org resetWorkspace:nil];
+        [org analyzeSynchronouslyWithFiles:nil mode:CKAnalysisModeFast];
+        report[@"corrupted_rules_fail_closed_in_batch"] = @(org.rows.count == 0);
+
+        // 4. Conflicting filenameStyle / preserveName / useYearMonth rules force Needs review.
+        CKUserRule *a = [[CKUserRule alloc] init];
+        a.ruleID = @"rA"; a.name = @"StyleA"; a.enabled = YES;
+        a.matchExtension = @"txt"; a.matchFilenameContains = @""; a.matchKeyword = @"invoice";
+        a.targetCategory = @"Finance"; a.targetFolder = @"Finance";
+        a.filenameStyle = @"preserve"; a.preserveName = YES; a.useYearMonth = NO; a.alwaysReview = NO;
+        CKUserRule *b = [a copy];
+        b.ruleID = @"rB"; b.name = @"StyleB"; b.filenameStyle = @"snake_case"; b.preserveName = NO; b.useYearMonth = YES;
+        CKRuleEvaluation *ev = CKEvaluateUserRules(@[a, b], @"inv.txt", @"txt", @"invoice 2026-01", nil);
+        report[@"conflicting_style_rules_force_review"] = @(ev.matched && ev.conflict && ev.alwaysReview);
+
+        // 5. Unresolved in_progress journal transaction blocks further batch execution.
+        NSURL *wsFile = [[org.workspaceRoot URLByAppendingPathComponent:@"Inbox" isDirectory:YES]
+                         URLByAppendingPathComponent:@"cs201_assignment_4.txt"];
+        CKDocumentIntake *wsIn = CKReadImmutableDocumentBuffer(wsFile, CKMaxDocumentBytes, nil);
+        NSArray *unresolved = @[@{
+            @"batch_id": @"b-unres", @"op_id": @"op-unres",
+            @"original_path": wsFile.path,
+            @"destination_path": [org.workspaceRoot URLByAppendingPathComponent:@"Finance/cs201_assignment_4.txt"].path,
+            @"inode": @(wsIn ? wsIn.inode : 1),
+            @"sha256": wsIn ? wsIn.sha256 : [@"" stringByPaddingToLength:64 withString:@"0" startingAtIndex:0],
+            @"status": @"in_progress",
+        }];
+        NSData *uData = [NSPropertyListSerialization dataWithPropertyList:unresolved format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        [uData writeToURL:journal atomically:YES];
+        CKPlannedOperation *blockedOp = [[CKPlannedOperation alloc] init];
+        blockedOp.opID = @"op-next"; blockedOp.originalPath = wsFile.path; blockedOp.originalFilename = @"cs201_assignment_4.txt";
+        blockedOp.category = @"Academic";
+        blockedOp.destinationDir = [org.workspaceRoot URLByAppendingPathComponent:@"Study / Research"].path;
+        blockedOp.suggestedFilename = @"cs201_assignment_4.txt"; blockedOp.moveApproved = YES;
+        blockedOp.sourceInode = wsIn.inode; blockedOp.sourceSize = wsIn.fileSize; blockedOp.sourceSHA256 = wsIn.sha256;
+        CKOperationResult *blockedRes = CKExecuteApprovedBatch(@[blockedOp], org.workspaceRoot, journal, nil).firstObject;
+        report[@"unresolved_journal_blocks_batch"] = @(!blockedRes.success && CKJournalHasUnresolvedTransactions(journal));
+
+        // 6. Concurrent idempotent cleanup across 4 threads.
+        CKDocumentAssistant *assistant = [[CKDocumentAssistant alloc] init];
+        dispatch_group_t grp = dispatch_group_create();
+        __block BOOL allClean = YES;
+        for (int i = 0; i < 4; i++) {
+            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (![assistant emergencyStopAndUnload]) allClean = NO;
+            });
+        }
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        report[@"concurrent_idempotent_cleanup_ok"] = @(allClean);
+
+        // 7. Recovery without valid workspaceRoot refuses (returns 0).
+        report[@"recovery_requires_workspace_root"] = @(CKRecoverInterruptedJournal(journal) == 0);
+
+        [fm removeItemAtURL:tmp error:nil];
+
+        BOOL allOK = YES;
+        for (NSString *k in report) {
+            if (![report[k] boolValue]) allOK = NO;
+        }
+        report[@"all_passed"] = @(allOK);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) { fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); }
+        return allOK ? 0 : 1;
     }
 }
 
 int main(int argc, const char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--test-v06-hardening") == 0) {
+        return CKRunTestV06Hardening();
+    }
     if (argc == 2 && strcmp(argv[1], "--test-user-rules") == 0) {
         return CKRunTestUserRules();
     }

@@ -295,7 +295,10 @@ CKRuleEvaluation *CKEvaluateUserRules(NSArray<CKUserRule *> *rules,
             CKUserRule *other = matched[i];
             if (other.alwaysReview != first.alwaysReview ||
                 ![other.targetFolder isEqual:first.targetFolder] ||
-                ![other.targetCategory isEqual:first.targetCategory]) {
+                ![other.targetCategory isEqual:first.targetCategory] ||
+                ![other.filenameStyle isEqual:first.filenameStyle] ||
+                other.preserveName != first.preserveName ||
+                other.useYearMonth != first.useYearMonth) {
                 ev.conflict = YES;
                 ev.alwaysReview = YES;
                 ev.preserveName = YES;

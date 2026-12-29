@@ -126,6 +126,18 @@ def build():
         shutil.copytree(SOURCE / "SyntheticTestDir", app_resources / "SyntheticTestDir")
     if (SOURCE / "SyntheticAdversarial").is_dir():
         shutil.copytree(SOURCE / "SyntheticAdversarial", app_resources / "SyntheticAdversarial")
+
+    # Generate signed SHA-256 fixture manifest for trusted synthetic provenance.
+    import hashlib
+    manifest = {}
+    for folder_name in ("SyntheticDocuments", "SyntheticTestDir", "SyntheticAdversarial"):
+        folder = app_resources / folder_name
+        if folder.is_dir():
+            for f in sorted(folder.iterdir()):
+                if f.is_file() and not f.name.startswith("."):
+                    manifest[f"{folder_name}/{f.name}"] = hashlib.sha256(f.read_bytes()).hexdigest()
+    (app_resources / "fixture-manifest.plist").write_bytes(plistlib.dumps(manifest))
+
     (OUT / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleIdentifier": APP_BUNDLE_ID,
         "CFBundleName": "CursorKittyDocumentAssistant",

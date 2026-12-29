@@ -243,7 +243,32 @@ static BOOL CKFileMatchesIdentityAndChecksum(NSString *path, uint64_t expectedIn
     return nowHash != nil && [nowHash isEqual:expectedSHA256];
 }
 
+static BOOL CKHasUnresolvedInArray(NSArray<NSDictionary *> *journal) {
+    for (NSDictionary *e in journal) {
+        NSString *s = e[@"status"];
+        if ([s isEqual:@"in_progress"] || [s isEqual:@"undo_in_progress"]) return YES;
+    }
+    return NO;
+}
+
+BOOL CKJournalHasUnresolvedTransactions(NSURL *journalURL) {
+    BOOL corrupted = NO;
+    NSArray<NSDictionary *> *loaded = CKLoadOperationJournalStrict(journalURL, &corrupted, nil);
+    if (!loaded || corrupted) return YES;
+    return CKHasUnresolvedInArray(loaded);
+}
+
+static BOOL CKOpenParentDirNoFollow(NSString *parentPath, NSURL *workspaceRoot, int *fdOut) {
+    NSString *canonParent = nil;
+    if (!CKIsInsideWorkspace(parentPath, workspaceRoot, &canonParent)) return NO;
+    int fd = open(canonParent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return NO;
+    if (fdOut) *fdOut = fd;
+    return YES;
+}
+
 NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL *workspaceRoot) {
+    if (!workspaceRoot || !workspaceRoot.isFileURL) return 0;
     int lockFd = CKAcquireJournalLock(journalURL);
     if (lockFd < 0) return 0;
     BOOL corrupted = NO;
@@ -262,18 +287,16 @@ NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL *work
             NSString *dst = e[@"destination_path"];
             uint64_t expectedInode = [e[@"inode"] unsignedLongLongValue];
             NSString *expectedHash = e[@"sha256"];
-            if (workspaceRoot) {
-                NSString *origParent = orig.stringByDeletingLastPathComponent;
-                NSString *dstParent = dst.stringByDeletingLastPathComponent;
-                CKDestinationValidation *ov = CKValidateDestinationURL([NSURL fileURLWithPath:origParent isDirectory:YES], workspaceRoot);
-                CKDestinationValidation *dv = CKValidateDestinationURL([NSURL fileURLWithPath:dstParent isDirectory:YES], workspaceRoot);
-                if (!ov.valid || !dv.valid || CKPathHasSymlinkComponent(orig) || CKPathHasSymlinkComponent(dst)) {
-                    e[@"status"] = @"failed";
-                    e[@"recovery_note"] = @"Refused recovery: path outside approved workspace or contains symlink.";
-                    entries[i] = e;
-                    recovered++;
-                    continue;
-                }
+            NSString *origParent = orig.stringByDeletingLastPathComponent;
+            NSString *dstParent = dst.stringByDeletingLastPathComponent;
+            CKDestinationValidation *ov = CKValidateDestinationURL([NSURL fileURLWithPath:origParent isDirectory:YES], workspaceRoot);
+            CKDestinationValidation *dv = CKValidateDestinationURL([NSURL fileURLWithPath:dstParent isDirectory:YES], workspaceRoot);
+            if (!ov.valid || !dv.valid || CKPathHasSymlinkComponent(orig) || CKPathHasSymlinkComponent(dst)) {
+                e[@"status"] = @"failed";
+                e[@"recovery_note"] = @"Refused recovery: path outside approved workspace or contains symlink.";
+                entries[i] = e;
+                recovered++;
+                continue;
             }
             struct stat origStat, dstStat;
             BOOL origExists = orig && lstat(orig.fileSystemRepresentation, &origStat) == 0;
@@ -305,14 +328,18 @@ NSUInteger CKRecoverInterruptedJournalInWorkspace(NSURL *journalURL, NSURL *work
         }
     }
     if (recovered > 0) {
-        (void)CKSaveOperationJournal(entries, journalURL);
+        if (!CKSaveOperationJournal(entries, journalURL)) {
+            CKReleaseJournalLock(lockFd);
+            return 0;
+        }
     }
     CKReleaseJournalLock(lockFd);
     return recovered;
 }
 
 NSUInteger CKRecoverInterruptedJournal(NSURL *journalURL) {
-    return CKRecoverInterruptedJournalInWorkspace(journalURL, nil);
+    (void)journalURL;
+    return 0; // Recovery requires an explicit valid workspaceRoot.
 }
 
 static CKOperationResult *CKMakeResult(NSString *opID, BOOL ok, NSString *status, NSString *msg, NSString *finalPath) {
@@ -329,10 +356,11 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
                                                      NSURL *workspaceRoot,
                                                      NSURL *journalURL,
                                                      BOOL (^isCancelled)(void)) {
+    NSArray<CKPlannedOperation *> *immutablePlan = [plan copy];
     NSMutableArray<CKOperationResult *> *results = [NSMutableArray array];
     int lockFd = CKAcquireJournalLock(journalURL);
     if (lockFd < 0) {
-        for (CKPlannedOperation *op in plan) {
+        for (CKPlannedOperation *op in immutablePlan) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: operation journal lock unavailable (concurrent operation).", nil)];
         }
         return results;
@@ -343,15 +371,22 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
     if (!loadedJournal || corrupted) {
         CKReleaseJournalLock(lockFd);
         NSString *msg = [NSString stringWithFormat:@"Refused (fail-closed): %@", journalErr ?: @"operation journal corrupted."];
-        for (CKPlannedOperation *op in plan) {
+        for (CKPlannedOperation *op in immutablePlan) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", msg, nil)];
+        }
+        return results;
+    }
+    if (CKHasUnresolvedInArray(loadedJournal)) {
+        CKReleaseJournalLock(lockFd);
+        for (CKPlannedOperation *op in immutablePlan) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: unresolved interrupted transaction in journal; review/recover first.", nil)];
         }
         return results;
     }
     NSMutableArray<NSDictionary *> *journal = [loadedJournal mutableCopy];
     NSString *batchID = [NSUUID UUID].UUIDString;
 
-    for (CKPlannedOperation *op in plan) {
+    for (CKPlannedOperation *op in immutablePlan) {
         if (isCancelled && isCancelled()) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Batch cancelled before execution.", nil)];
             continue;
@@ -372,8 +407,8 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
             continue;
         }
         struct stat srcStat;
-        if (lstat(canonSrc.fileSystemRepresentation, &srcStat) != 0 || !S_ISREG(srcStat.st_mode)) {
-            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: source is missing, symlink, or not a regular file.", nil)];
+        if (lstat(canonSrc.fileSystemRepresentation, &srcStat) != 0 || !S_ISREG(srcStat.st_mode) || srcStat.st_nlink != 1) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: source is missing, symlink, hardlink, or not a regular file.", nil)];
             continue;
         }
         if ((uint64_t)srcStat.st_size != op.sourceSize || (uint64_t)srcStat.st_ino != op.sourceInode) {
@@ -386,12 +421,22 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
             continue;
         }
 
-        // Validate destination directory and target filename strictly inside workspace.
+        // Validate destination directory via descriptor (O_DIRECTORY | O_NOFOLLOW).
         CKDestinationValidation *destCheck = CKValidateDestinationURL([NSURL fileURLWithPath:op.destinationDir isDirectory:YES], workspaceRoot);
         if (!destCheck.valid || !destCheck.canonicalPath) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", [NSString stringWithFormat:@"Refused destination: %@", destCheck.reason], nil)];
             continue;
         }
+        int srcDirFd = -1, dstDirFd = -1;
+        if (!CKOpenParentDirNoFollow(canonSrc.stringByDeletingLastPathComponent, workspaceRoot, &srcDirFd) ||
+            !CKOpenParentDirNoFollow(destCheck.canonicalPath, workspaceRoot, &dstDirFd)) {
+            if (srcDirFd >= 0) close(srcDirFd);
+            if (dstDirFd >= 0) close(dstDirFd);
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: parent directory descriptor verification failed.", nil)];
+            continue;
+        }
+        close(srcDirFd);
+        close(dstDirFd);
         NSString *targetName = op.renameApproved ? op.suggestedFilename : op.originalFilename;
         if (!CKIsSafeFilenameOnly(targetName)) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: unsafe target filename.", nil)];

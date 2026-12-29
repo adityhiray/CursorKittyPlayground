@@ -57,6 +57,8 @@ typedef NSString * _Nullable (^CKBatchLLMInferBlock)(NSString *prompt,
 @property(nonatomic, copy, nullable) CKBatchSecurityPreflightBlock securityPreflight;
 @property(nonatomic, copy, nullable) CKBatchLLMInferBlock llmInfer;
 @property(nonatomic, copy, nullable) void (^onCancelInference)(void);
+@property(nonatomic, copy, nullable) void (^onInferenceStarted)(void);
+@property(nonatomic, copy, nullable) BOOL (^manifestVerifier)(NSString *filename, NSString *sha256);
 @property(nonatomic, strong, nullable) NSArray<NSURL *> *selectedFiles;
 @property(nonatomic, strong, nullable) NSURL *rulesURL;
 @property(nonatomic, copy) NSArray<CKUserRule *> *userRules;

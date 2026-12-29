@@ -1,8 +1,14 @@
 #import "doc_extractor.h"
 #import "adversarial_guard.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <PDFKit/PDFKit.h>
+#import <fcntl.h>
 #import <sys/stat.h>
+#import <unistd.h>
 #import <zlib.h>
+
+@implementation CKDocumentIntake
+@end
 
 static const NSUInteger CKMaxPDFPages = 20;
 static const NSUInteger CKMaxRawFileBytes = 2 * 1024 * 1024;
@@ -11,36 +17,89 @@ static const NSUInteger CKMaxZIPEntries = 128;
 static const NSUInteger CKMaxDOCXXMLBytes = 512 * 1024;
 static const NSUInteger CKMaxXMLNestingDepth = 64;
 
-static BOOL CKCheckRegularFileSize(NSURL *url, NSUInteger maxFileBytes, NSString **errorOut) {
-    struct stat st;
-    if (lstat(url.path.fileSystemRepresentation, &st) != 0) {
-        if (errorOut) *errorOut = @"Document could not be inspected.";
-        return NO;
+CKDocumentIntake *CKReadImmutableDocumentBuffer(NSURL *fileURL,
+                                                NSUInteger maxFileBytes,
+                                                NSString **errorOut) {
+    if (!fileURL || !fileURL.isFileURL) {
+        if (errorOut) *errorOut = @"Invalid document URL.";
+        return nil;
     }
-    if (S_ISLNK(st.st_mode)) {
-        if (errorOut) *errorOut = @"Symlink documents are refused.";
-        return NO;
+    int fd = open(fileURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errorOut) *errorOut = @"Document could not be opened (missing, unreadable, or symlink).";
+        return nil;
     }
-    if (!S_ISREG(st.st_mode)) {
+    struct stat before;
+    if (fstat(fd, &before) != 0) {
+        close(fd);
+        if (errorOut) *errorOut = @"Document metadata could not be inspected.";
+        return nil;
+    }
+    if (!S_ISREG(before.st_mode)) {
+        close(fd);
         if (errorOut) *errorOut = @"Only regular files are supported.";
-        return NO;
+        return nil;
     }
-    if ((uint64_t)st.st_size > maxFileBytes) {
-        if (errorOut) *errorOut = @"Document exceeds strict pre-read file size limit.";
-        return NO;
+    if (before.st_nlink != 1) {
+        close(fd);
+        if (errorOut) *errorOut = @"Hardlinked documents are refused.";
+        return nil;
     }
-    return YES;
+    if (before.st_size <= 0 || (uint64_t)before.st_size > maxFileBytes) {
+        close(fd);
+        if (errorOut) *errorOut = @"Document is empty or exceeds strict pre-read file size limit.";
+        return nil;
+    }
+    NSMutableData *buf = [NSMutableData dataWithCapacity:(NSUInteger)before.st_size];
+    uint8_t chunk[8192];
+    ssize_t n = 0;
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        if (buf.length + (NSUInteger)n > maxFileBytes) {
+            close(fd);
+            if (errorOut) *errorOut = @"Document grew past strict size limit during intake.";
+            return nil;
+        }
+        [buf appendBytes:chunk length:(NSUInteger)n];
+    }
+    struct stat after;
+    int afterOK = fstat(fd, &after);
+    close(fd);
+    if (n < 0 || afterOK != 0 ||
+        after.st_ino != before.st_ino ||
+        after.st_dev != before.st_dev ||
+        after.st_size != before.st_size ||
+        after.st_nlink != 1) {
+        if (errorOut) *errorOut = @"Document identity changed during intake.";
+        return nil;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(buf.bytes, (CC_LONG)buf.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    CKDocumentIntake *intake = [[CKDocumentIntake alloc] init];
+    intake.filename = fileURL.lastPathComponent ?: @"";
+    intake.extension = (fileURL.pathExtension ?: @"").lowercaseString;
+    intake.rawData = [buf copy]; // immutable snapshot
+    intake.sha256 = hex;
+    intake.fileSize = (uint64_t)buf.length;
+    intake.inode = (uint64_t)before.st_ino;
+    return intake;
 }
 
-static NSString *CKExtractPDFText(NSURL *url, NSUInteger maxBytes, NSString **errorOut) {
-    PDFDocument *doc = [[PDFDocument alloc] initWithURL:url];
+static NSString *CKExtractPDFTextFromData(NSData *pdfData, NSUInteger maxBytes, NSString **errorOut) {
+    PDFDocument *doc = [[PDFDocument alloc] initWithData:pdfData];
     if (!doc || doc.pageCount == 0) {
         if (errorOut) *errorOut = @"Could not open PDF document.";
         return nil;
     }
-    NSUInteger limitPages = MIN(doc.pageCount, CKMaxPDFPages);
+    if (doc.pageCount > CKMaxPDFPages) {
+        if (errorOut) *errorOut = @"PDF exceeds maximum allowed page count.";
+        return nil;
+    }
     NSMutableString *out = [NSMutableString string];
-    for (NSUInteger i = 0; i < limitPages; i++) {
+    for (NSUInteger i = 0; i < doc.pageCount; i++) {
         PDFPage *page = [doc pageAtIndex:i];
         NSString *pageText = page.string;
         if (pageText.length > 0) {
@@ -124,6 +183,10 @@ static NSData *CKReadDOCXEntry(NSData *zipData, NSString *targetName, BOOL *foun
             return nil;
         }
         NSString *entryName = [[NSString alloc] initWithBytes:bytes + nameOff length:nameLen encoding:NSUTF8StringEncoding];
+        if (!entryName || [entryName containsString:@".."] || [entryName hasPrefix:@"/"] || [entryName containsString:@"\\"]) {
+            if (errorOut) *errorOut = @"Malformed or unsafe DOCX archive entry path.";
+            return nil;
+        }
         NSString *entryLow = entryName.lowercaseString ?: @"";
         if ([entryLow containsString:@"vbaproject"] || [entryLow containsString:@"activex"] || [entryLow containsString:@"oleobject"]) {
             if (foundMacroOut) *foundMacroOut = YES;
@@ -233,6 +296,11 @@ static NSString *CKExtractDOCXText(NSData *zipData, NSUInteger maxBytes, NSStrin
         if (errorOut) *errorOut = @"ADVERSARIAL:DOCX XML contains disallowed DTD/ENTITY declaration.";
         return nil;
     }
+    if ([xmlStr localizedCaseInsensitiveContainsString:@"w:vanish"] ||
+        [xmlStr localizedCaseInsensitiveContainsString:@"w:webHidden"]) {
+        if (errorOut) *errorOut = @"ADVERSARIAL:DOCX XML contains hidden text formatting.";
+        return nil;
+    }
 
     NSXMLParser *parser = [[NSXMLParser alloc] initWithData:xmlData];
     parser.shouldResolveExternalEntities = NO;
@@ -253,15 +321,13 @@ static NSString *CKExtractDOCXText(NSData *zipData, NSUInteger maxBytes, NSStrin
     return text;
 }
 
-NSString *CKExtractSyntheticDocumentText(NSURL *fileURL, NSUInteger maxBytes, NSString **errorOut) {
-    NSString *ext = fileURL.pathExtension.lowercaseString ?: @"";
-    NSUInteger fileCap = ([ext isEqual:@"txt"] || [ext isEqual:@"csv"]) ? maxBytes : CKMaxRawFileBytes;
-    if (!CKCheckRegularFileSize(fileURL, fileCap, errorOut)) {
-        return nil;
-    }
-    NSData *rawData = [NSData dataWithContentsOfURL:fileURL options:NSDataReadingMappedIfSafe error:nil];
-    if (!rawData) {
-        if (errorOut) *errorOut = @"Document is unreadable.";
+NSString *CKExtractTextFromBuffer(NSData *rawData,
+                                  NSString *extension,
+                                  NSUInteger maxTextBytes,
+                                  NSString **errorOut) {
+    NSString *ext = (extension ?: @"").lowercaseString;
+    if (!rawData || rawData.length == 0) {
+        if (errorOut) *errorOut = @"Empty document buffer.";
         return nil;
     }
     if (!CKVerifyFileStructure(rawData, ext, errorOut)) {
@@ -271,11 +337,19 @@ NSString *CKExtractSyntheticDocumentText(NSURL *fileURL, NSUInteger maxBytes, NS
         return [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding];
     }
     if ([ext isEqual:@"pdf"]) {
-        return CKExtractPDFText(fileURL, maxBytes, errorOut);
+        return CKExtractPDFTextFromData(rawData, maxTextBytes, errorOut);
     }
     if ([ext isEqual:@"docx"]) {
-        return CKExtractDOCXText(rawData, maxBytes, errorOut);
+        return CKExtractDOCXText(rawData, maxTextBytes, errorOut);
     }
     if (errorOut) *errorOut = @"Unsupported document extension.";
     return nil;
+}
+
+NSString *CKExtractSyntheticDocumentText(NSURL *fileURL, NSUInteger maxBytes, NSString **errorOut) {
+    NSString *ext = fileURL.pathExtension.lowercaseString ?: @"";
+    NSUInteger fileCap = ([ext isEqual:@"txt"] || [ext isEqual:@"csv"]) ? maxBytes : CKMaxRawFileBytes;
+    CKDocumentIntake *intake = CKReadImmutableDocumentBuffer(fileURL, fileCap, errorOut);
+    if (!intake) return nil;
+    return CKExtractTextFromBuffer(intake.rawData, intake.extension, maxBytes, errorOut);
 }
