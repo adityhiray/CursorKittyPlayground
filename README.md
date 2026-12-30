@@ -1,8 +1,8 @@
-# CursorKitty Playground
-Native macOS desktop companion using Python + PyObjC, with original pre-rendered white kitten sprites. Separate from CursorKitty and CursorKittyAI. No Swift compilation required and no ML/cloud account.
+# CursorKitty Playground (v0.9)
 
-## Run on your Mac
-Extract this folder under ~/Documents/TUD. In VS Code Terminal:
+Native macOS desktop companion and separate sandboxed file-organization tools built with Python/PyObjC and Clang/AppKit (Apple Silicon / macOS). No Swift compilation required, no cloud AI, and no network access inside the sandboxed assistant or organizer.
+
+## Run the Desktop Companion
 ```bash
 cd ~/Documents/TUD/CursorKittyPlayground
 conda activate cursorkitty
@@ -10,23 +10,79 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests
 ./run.command
 ```
-Look for the paw icon in the menu bar. Choose Play & explore, Chase cursor, Rest here, Hide kitten, Reset onto nearest platform, or Quit. The assistant menu also offers Talk to Kitty, a filename-only organization preview, and an explicit offline worker isolation check. Quit via the menu before restarting. The application opens a click-through transparent native panel. The terminal runs the process until the application quits.
+Use the paw icon in the menu bar to choose Play & explore, Chase cursor, Rest here, Hide kitten, Reset onto nearest platform, Talk to Kitty, or Quit. The panel is click-through and polls window metadata four times per second while visible with no screen capture or telemetry by default.
 
-## What this version does
-- Treats visible, sufficiently wide top edges of ordinary layer-0 application windows as one-way platforms.
-- Clips hidden sections against overlapping front windows and includes the primary display's usable bottom edge as a floor.
-- Perches on a window at startup, walks, picks autonomous destinations, accelerates and jumps to reachable platforms; descends under gravity and lands on the first platform under its feet.
-- Chases nearby cursor in Play mode or actively seeks cursor-adjacent surfaces in Chase mode. Does not fly to the cursor.
-- Drops if a supporting platform disappears and can be reset from its menu.
-- Uses cached images, polls window metadata four times per second while visible; no screen capture, no screen pixels saved, no telemetry.
-- Offers a user-initiated probe of the signed synthetic worker's App Sandbox; the worker exits after 120 seconds idle and is closed when the app quits.
-- The worker check does not load an LLM or process documents. The main CursorKitty app is not independently network-sandboxed.
+## Controlled File Organizer (`CursorKittyFileOrganizer.app`, v0.9)
+A separate, ad-hoc signed, App-Sandboxed utility with **only** these entitlements:
+- `com.apple.security.app-sandbox = true`
+- `com.apple.security.files.user-selected.read-write = true`
 
-## Source layout
-- kitty/physics.py: deterministic movement logic and platform clipping, portable unit tests.
-- kitty/app.py: PyObjC/AppKit UI, Quartz window metadata and pointer queries.
-- assets/sprites: original white kitten art.
-- notebooks/01_platform_playground.ipynb: optional local simulation for development.
+It has **zero network entitlements**, **zero LLM integration**, **zero XPC services**, and **zero shell execution**.
 
-## Limitations
-Primary display only in this first version. Application outer top edges only, not lines inside documents. No true 3D rig, physical body collider or mouse pounce interaction. Jumps use a simplified ballistic arc, limited by reachability. If no suitable ledges are reachable the cat walks on its current surface; Reset lets you move it to the nearest other platform. Sitting, jumping and sleeping are static rendered poses; only walking/running have a frame sequence. This is native Python source, not a signed standalone app bundle. Physics unit tests and Python syntax checked on Linux; the PyObjC GUI must be tested on a real Mac.
+### Build and Run
+```bash
+conda activate cursorkitty
+python file_organizer/build_file_organizer.py
+open file_organizer/build/CursorKittyFileOrganizer.app
+```
+
+### Features
+- **Unified Selection (`Choose Files or Folder…`)**: Single native `NSOpenPanel` supporting a single file, multiple individual files, or a single folder. Mixed file+folder and multi-folder selections are rejected explicitly.
+- **Scoped Rescanning (`Rescan Selection`)**: Preserves the original selection scope (individual selected files stay scoped to those files; authorizing a workspace for Apply never widens rescan into folder scanning).
+- **Document Types (`TXT`, `CSV`, `JSON`)**: All three are treated identically as ordinary untrusted documents. JSON is never parsed or executed as file-operation instructions; JSON proposal import has been removed.
+- **Rules-Based Classification**: Reuses `document_assistant/hybrid_classifier.m` deterministically in memory (no LLM, no intermediate JSON files).
+- **Separated Statuses**:
+  - `Ready`: Safely validated with a deterministic category and destination.
+  - `Needs review` (orange): Safely validated file with uncertain classification; remains editable for manual override and explicit review.
+  - `Blocked` (red): Genuine security, filesystem, extension, encoding, symlink/hardlink, size, or outside-workspace failure; editing and approvals are disabled.
+  - Operation statuses: `completed` (green), `skipped` (secondary), `failed` (red), `Undone` (blue).
+- **Manual Overrides**: Edit the suggested filename and approved destination folder for any non-blocked file (including `Needs review`). Manual inputs pass the exact same validation checks (safe filename, preserved extension, approved category folder, workspace containment when authorized) and clear affected approvals on change.
+- **Independent Move & Rename Approvals**: `Move` and `Rename` checkboxes are independently selectable for all four combinations. No-op approvals (unchanged filename or same-directory destination) are disabled. Explicitly approved, safely validated rename-only operations are permitted on `Needs review` files.
+- **Execution, History & Undo**:
+  - Explicit confirmation dialog before applying approved operations.
+  - Atomic, same-volume, no-overwrite moves/renames via descriptor-relative `renameatx_np(..., RENAME_EXCL)` with inode, size, and SHA-256 verification.
+  - Local operation journal recording source, destination, identity, checksum, status, and timestamp.
+  - **History…**, **Undo Last Op…**, and **Undo Last Batch…** (per-file undo with confirmation). Undo updates tracked selection URLs directly from validated journal paths across rescans.
+- **Native macOS Menus & Shortcuts**: Standard AppKit App, File, and Edit menus (`Cmd+Q`, `Cmd+W`, `Cmd+Z`, `Cmd+Shift+Z`, `Cmd+X`, `Cmd+C`, `Cmd+V`, `Cmd+A`) using the normal responder chain. Text-editing Undo/Redo are strictly separate from filesystem Undo. No clipboard monitoring or global keyboard hooks.
+
+## Pilot Restrictions & Current Limitations
+- **Disposable Workspace Required for Writes**: Applying or undoing filesystem operations requires an explicitly authorized local, non-symlink, non-cloud directory containing a single-link regular file named `.cursorkitty-disposable-workspace`. This marker designates workspace intent only and does not prove document contents are synthetic. Real personal-document processing remains disabled.
+- **Deferred Workspace Authorization**: Individual files are analyzed immediately using only their explicit file-selection permissions. When Apply requires directory write authorization, the native folder picker opens directly (no redundant custom alert), pre-positioned at the suggested containing folder when possible. Valid session workspaces covering all approved files are reused without re-prompting.
+- **Scan Limits**:
+  - Maximum **64 items** per discovery or selection scan (partial scans are explicitly disclosed).
+  - Maximum **64 KiB** per document file (regular single-link files only; symlinks, hardlinks, empty, binary/null-byte, invalid UTF-8, and oversized files are rejected).
+  - Folder discovery scans **only** direct entries of the workspace root and its optional same-volume, non-symlink `Inbox/` directory using descriptor-relative enumeration (`fdopendir` / `readdir`).
+- **Residual Caveats**:
+  - Descriptor-relative operations reduce race windows but do not eliminate all possible concurrent filesystem TOCTOU conditions.
+  - **Undo Last Batch…** restores files one at a time (not whole-batch atomic); partial failures are reported explicitly.
+  - `CursorKittyFileOrganizer.app` is rules-only; it does not invoke the local LLM.
+  - The main Python desktop companion (`kitty/`) is not independently network-sandboxed.
+- **Document Assistant (`document_assistant/`)**: Separate read-only sandboxed app (`user-selected.read-only`) with embedded sandboxed `KittyAIWorkerXPC.xpc` (no network/file entitlements) running local Qwen3 1.7B Q4_K_M CPU-only with a 1.5 GiB system memory reserve. Live LLM tests require sufficient free memory (`CURSORKITTY_TEST_LLAMA=1`).
+
+## Planned for v0.10 (Not Yet Implemented)
+- **Persistent directory authorization** (e.g., sandbox-compatible security-scoped bookmarks) to retain approved workspace access across application restarts. In v0.9, authorization is **session-scoped only**.
+
+## Verification
+```bash
+# Python regression suite (set CURSORKITTY_TEST_LLAMA=1 when memory permits)
+CURSORKITTY_TEST_LLAMA=0 python -m unittest discover -s tests -v
+
+# Native File Organizer regression & isolation
+file_organizer/build/CursorKittyFileOrganizer.app/Contents/MacOS/CursorKittyFileOrganizer --test-file-organizer
+file_organizer/build/CursorKittyFileOrganizer.app/Contents/MacOS/CursorKittyFileOrganizer --verify-isolation /path/to/outside_probe.txt
+
+# Native Document Assistant regression & isolation
+document_assistant/build/CursorKittyDocumentAssistant.app/Contents/MacOS/CursorKittyDocumentAssistant --test-file-ops
+document_assistant/build/CursorKittyDocumentAssistant.app/Contents/MacOS/CursorKittyDocumentAssistant --test-v06-hardening
+document_assistant/build/CursorKittyDocumentAssistant.app/Contents/MacOS/CursorKittyDocumentAssistant --test-adversarial
+document_assistant/build/CursorKittyDocumentAssistant.app/Contents/MacOS/CursorKittyDocumentAssistant --verify-isolation
+```
+
+## Source Layout
+- `kitty/physics.py`: deterministic movement logic and platform clipping (independent of PyObjC).
+- `kitty/app.py`: PyObjC/AppKit UI, Quartz window metadata, and pointer queries.
+- `file_organizer/`: standalone sandboxed `CursorKittyFileOrganizer.app` (v0.9).
+- `document_assistant/`: standalone read-only sandboxed `CursorKittyDocumentAssistant.app`, shared `file_ops.m`, `folder_mapping.m`, `hybrid_classifier.m`, and embedded XPC worker.
+- `assets/sprites`: original white kitten artwork.
+- `docs/CursorKittyGuide.pdf`: historical pre-v0.9 build manual (see release notes for discrepancies with v0.9).
+- `tests/`: Python unit tests.

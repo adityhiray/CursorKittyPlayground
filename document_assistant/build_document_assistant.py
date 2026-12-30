@@ -88,8 +88,8 @@ def build():
         "CFBundleName": "KittyAIWorkerXPC",
         "CFBundleExecutable": "KittyAIWorkerXPC",
         "CFBundlePackageType": "XPC!",
-        "CFBundleVersion": "1",
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleVersion": "9",
+        "CFBundleShortVersionString": "0.9.0",
         "XPCService": {
             "ServiceType": "Application",
             "JoinExistingSession": False,
@@ -144,8 +144,8 @@ def build():
         "CFBundleName": "CursorKittyDocumentAssistant",
         "CFBundleExecutable": "CursorKittyDocumentAssistant",
         "CFBundlePackageType": "APPL",
-        "CFBundleVersion": "1",
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleVersion": "9",
+        "CFBundleShortVersionString": "0.9.0",
         "LSApplicationCategoryType": "public.app-category.utilities",
         "NSHighResolutionCapable": True,
     }))

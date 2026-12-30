@@ -15,3 +15,5 @@ kitty/behemot-cat.zip
 worker/build/
 
 /document_assistant/build/
+/file_organizer/build/
+/build_dependencies/

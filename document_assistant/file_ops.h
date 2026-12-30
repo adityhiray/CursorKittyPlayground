@@ -27,6 +27,25 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) NSString *finalPath;
 @end
 
+// Immutable, defensively copied snapshot of an approved operation record.
+// Post-approval mutations to the original CKPlannedOperation cannot affect execution.
+@interface CKImmutableApprovedOp : NSObject
+@property(nonatomic, copy, readonly) NSString *opID;
+@property(nonatomic, copy, readonly) NSString *originalPath;
+@property(nonatomic, copy, readonly) NSString *originalFilename;
+@property(nonatomic, copy, readonly) NSString *category;
+@property(nonatomic, copy, readonly) NSString *destinationDir;
+@property(nonatomic, copy, readonly) NSString *suggestedFilename;
+@property(nonatomic, readonly) BOOL moveApproved;
+@property(nonatomic, readonly) BOOL renameApproved;
+@property(nonatomic, copy, readonly) NSString *sourceSHA256;
+@property(nonatomic, readonly) uint64_t sourceSize;
+@property(nonatomic, readonly) uint64_t sourceInode;
+- (instancetype)initWithPlannedOperation:(CKPlannedOperation *)op;
+@end
+
+BOOL CKIsConfidentlyLocalPath(NSString *path);
+
 NSString * _Nullable CKSHA256OfFile(NSURL *fileURL);
 NSString * _Nullable CKSHA256OfData(NSData *data);
 NSURL * _Nullable CKResetDisposableSyntheticWorkspace(NSURL *appSupportDir, NSURL *bundledTestDir, NSString * _Nullable * _Nullable errorOut);

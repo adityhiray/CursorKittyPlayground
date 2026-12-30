@@ -15,6 +15,41 @@
 @implementation CKOperationResult
 @end
 
+@implementation CKImmutableApprovedOp
+- (instancetype)initWithPlannedOperation:(CKPlannedOperation *)op {
+    self = [super init];
+    if (self) {
+        _opID = [op.opID ?: @"" copy];
+        _originalPath = [op.originalPath ?: @"" copy];
+        _originalFilename = [op.originalFilename ?: @"" copy];
+        _category = [op.category ?: @"" copy];
+        _destinationDir = [op.destinationDir ?: @"" copy];
+        _suggestedFilename = [op.suggestedFilename ?: @"" copy];
+        _moveApproved = op.moveApproved;
+        _renameApproved = op.renameApproved;
+        _sourceSHA256 = [op.sourceSHA256 ?: @"" copy];
+        _sourceSize = op.sourceSize;
+        _sourceInode = op.sourceInode;
+    }
+    return self;
+}
+@end
+
+BOOL CKIsConfidentlyLocalPath(NSString *path) {
+    if (!path || path.length == 0 || CKIsCloudBackedPath(path)) return NO;
+    NSString *low = path.lowercaseString;
+    for (NSString *token in @[@"mobile documents", @"com~apple~clouddocs", @"icloud",
+                              @"dropbox", @"onedrive", @"google drive", @"/volumes/net", @"/net/"]) {
+        if ([low containsString:token]) return NO;
+    }
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSNumber *isLocal = nil;
+    if (![url getResourceValue:&isLocal forKey:NSURLVolumeIsLocalKey error:nil] || isLocal == nil) {
+        return NO; // Cannot confidently establish local status -> reject.
+    }
+    return [isLocal boolValue];
+}
+
 NSString *CKSHA256OfFile(NSURL *fileURL) {
     if (!fileURL || !fileURL.isFileURL) return nil;
     int fd = open(fileURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
@@ -223,6 +258,29 @@ NSArray<NSDictionary *> *CKLoadOperationJournal(NSURL *journalURL) {
     return CKLoadOperationJournalStrict(journalURL, nil, nil) ?: @[];
 }
 
+static NSString *CKSHA256OfFD(int fd, uint64_t maxBytes) {
+    if (fd < 0) return nil;
+    if (lseek(fd, 0, SEEK_SET) != 0) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[8192];
+    uint64_t total = 0;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        total += (uint64_t)n;
+        if (total > maxBytes) return nil;
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    }
+    if (n < 0) return nil;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
 static BOOL CKSaveOperationJournal(NSArray<NSDictionary *> *entries, NSURL *journalURL) {
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:entries
                                                               format:NSPropertyListXMLFormat_v1_0
@@ -230,8 +288,24 @@ static BOOL CKSaveOperationJournal(NSArray<NSDictionary *> *entries, NSURL *jour
                                                                error:nil];
     if (!data) return NO;
     if (![data writeToURL:journalURL options:NSDataWritingAtomic error:nil]) return NO;
-    chmod(journalURL.fileSystemRepresentation, 0600);
-    return YES;
+    int fd = open(journalURL.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NO;
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        return NO;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        return NO;
+    }
+    close(fd);
+    NSString *parent = journalURL.path.stringByDeletingLastPathComponent;
+    if (parent.length == 0) return NO;
+    int dfd = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) return NO;
+    int dsync = fsync(dfd);
+    close(dfd);
+    return (dsync == 0);
 }
 
 static BOOL CKFileMatchesIdentityAndChecksum(NSString *path, uint64_t expectedInode, NSString *expectedSHA256) {
@@ -356,11 +430,15 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
                                                      NSURL *workspaceRoot,
                                                      NSURL *journalURL,
                                                      BOOL (^isCancelled)(void)) {
-    NSArray<CKPlannedOperation *> *immutablePlan = [plan copy];
+    // Snapshot into immutable, defensively copied records so post-approval mutation cannot affect execution.
+    NSMutableArray<CKImmutableApprovedOp *> *immutablePlan = [NSMutableArray arrayWithCapacity:plan.count];
+    for (CKPlannedOperation *rawOp in plan) {
+        [immutablePlan addObject:[[CKImmutableApprovedOp alloc] initWithPlannedOperation:rawOp]];
+    }
     NSMutableArray<CKOperationResult *> *results = [NSMutableArray array];
     int lockFd = CKAcquireJournalLock(journalURL);
     if (lockFd < 0) {
-        for (CKPlannedOperation *op in immutablePlan) {
+        for (CKImmutableApprovedOp *op in immutablePlan) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: operation journal lock unavailable (concurrent operation).", nil)];
         }
         return results;
@@ -371,14 +449,14 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
     if (!loadedJournal || corrupted) {
         CKReleaseJournalLock(lockFd);
         NSString *msg = [NSString stringWithFormat:@"Refused (fail-closed): %@", journalErr ?: @"operation journal corrupted."];
-        for (CKPlannedOperation *op in immutablePlan) {
+        for (CKImmutableApprovedOp *op in immutablePlan) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", msg, nil)];
         }
         return results;
     }
     if (CKHasUnresolvedInArray(loadedJournal)) {
         CKReleaseJournalLock(lockFd);
-        for (CKPlannedOperation *op in immutablePlan) {
+        for (CKImmutableApprovedOp *op in immutablePlan) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: unresolved interrupted transaction in journal; review/recover first.", nil)];
         }
         return results;
@@ -386,17 +464,21 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
     NSMutableArray<NSDictionary *> *journal = [loadedJournal mutableCopy];
     NSString *batchID = [NSUUID UUID].UUIDString;
 
-    for (CKPlannedOperation *op in immutablePlan) {
+    for (CKImmutableApprovedOp *op in immutablePlan) {
         if (isCancelled && isCancelled()) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Batch cancelled before execution.", nil)];
             continue;
         }
-        if (!op.moveApproved) {
-            [results addObject:CKMakeResult(op.opID, YES, @"skipped", @"Move rejected by user; file untouched.", op.originalPath)];
+        if (!op.moveApproved && !op.renameApproved) {
+            [results addObject:CKMakeResult(op.opID, YES, @"skipped", @"Move and Rename rejected by user; file untouched.", op.originalPath)];
             continue;
         }
-        if ([op.category isEqual:@"Needs review"] || [op.category isEqual:@"Needs security review"]) {
-            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: review-required documents cannot be moved automatically.", op.originalPath)];
+        if ([op.category isEqual:@"Needs security review"]) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: security-review documents cannot be moved or renamed.", op.originalPath)];
+            continue;
+        }
+        if ([op.category isEqual:@"Needs review"] && op.moveApproved) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: review-required documents cannot be moved without an approved destination category.", op.originalPath)];
             continue;
         }
 
@@ -421,8 +503,10 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
             continue;
         }
 
-        // Validate destination directory via descriptor (O_DIRECTORY | O_NOFOLLOW).
-        CKDestinationValidation *destCheck = CKValidateDestinationURL([NSURL fileURLWithPath:op.destinationDir isDirectory:YES], workspaceRoot);
+        // Rename-only keeps the existing source directory; Move (with or without Rename) uses op.destinationDir.
+        NSString *effectiveDestDir = op.moveApproved ? op.destinationDir : canonSrc.stringByDeletingLastPathComponent;
+        // Open source and destination parent directories via held descriptors (O_DIRECTORY | O_NOFOLLOW).
+        CKDestinationValidation *destCheck = CKValidateDestinationURL([NSURL fileURLWithPath:effectiveDestDir isDirectory:YES], workspaceRoot);
         if (!destCheck.valid || !destCheck.canonicalPath) {
             [results addObject:CKMakeResult(op.opID, NO, @"failed", [NSString stringWithFormat:@"Refused destination: %@", destCheck.reason], nil)];
             continue;
@@ -435,46 +519,122 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: parent directory descriptor verification failed.", nil)];
             continue;
         }
-        close(srcDirFd);
-        close(dstDirFd);
+        // Reject cross-volume moves.
+        struct stat srcDirStat, dstDirStat;
+        if (fstat(srcDirFd, &srcDirStat) != 0 || fstat(dstDirFd, &dstDirStat) != 0 ||
+            srcDirStat.st_dev != dstDirStat.st_dev) {
+            close(srcDirFd);
+            close(dstDirFd);
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: cross-volume move is disallowed.", nil)];
+            continue;
+        }
+        NSString *srcBase = canonSrc.lastPathComponent;
+        // Anchor source verification to srcDirFd using openat(O_NOFOLLOW | O_NONBLOCK).
+        int srcFd = openat(srcDirFd, srcBase.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (srcFd < 0) {
+            close(srcDirFd);
+            close(dstDirFd);
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: source could not be opened safely via descriptor.", nil)];
+            continue;
+        }
+        struct stat fdStat;
+        if (fstat(srcFd, &fdStat) != 0 || !S_ISREG(fdStat.st_mode) || fdStat.st_nlink != 1 ||
+            fdStat.st_dev != srcDirStat.st_dev ||
+            (uint64_t)fdStat.st_ino != op.sourceInode ||
+            (uint64_t)fdStat.st_size != op.sourceSize) {
+            close(srcFd);
+            close(srcDirFd);
+            close(dstDirFd);
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: source identity mismatch on anchored descriptor.", nil)];
+            continue;
+        }
+        NSString *fdHash = CKSHA256OfFD(srcFd, 2 * 1024 * 1024);
+        close(srcFd);
+        if (!fdHash || ![fdHash isEqual:op.sourceSHA256]) {
+            close(srcDirFd);
+            close(dstDirFd);
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: source checksum mismatch on anchored descriptor.", nil)];
+            continue;
+        }
         NSString *targetName = op.renameApproved ? op.suggestedFilename : op.originalFilename;
         if (!CKIsSafeFilenameOnly(targetName)) {
+            close(srcDirFd);
+            close(dstDirFd);
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: unsafe target filename.", nil)];
             continue;
         }
         NSString *dstPath = [destCheck.canonicalPath stringByAppendingPathComponent:targetName];
         if (CKPathHasSymlinkComponent(dstPath)) {
+            close(srcDirFd);
+            close(dstDirFd);
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: destination path contains a symlink.", nil)];
             continue;
         }
         struct stat dstStat;
-        if (lstat(dstPath.fileSystemRepresentation, &dstStat) == 0) {
+        if (fstatat(dstDirFd, targetName.fileSystemRepresentation, &dstStat, AT_SYMLINK_NOFOLLOW) == 0) {
+            close(srcDirFd);
+            close(dstDirFd);
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: destination file already exists (no-overwrite).", nil)];
             continue;
         }
 
-        // Record in_progress BEFORE executing atomic move for crash recovery.
+        // Record in_progress BEFORE executing atomic renameatx_np for crash recovery.
         NSMutableDictionary *jEntry = [@{
             @"batch_id": batchID,
             @"op_id": op.opID ?: [NSUUID UUID].UUIDString,
             @"original_path": canonSrc,
             @"destination_path": dstPath,
-            @"inode": @((uint64_t)srcStat.st_ino),
-            @"sha256": currentHash,
+            @"inode": @((uint64_t)fdStat.st_ino),
+            @"sha256": fdHash,
             @"status": @"in_progress",
             @"timestamp": @([NSDate date].timeIntervalSince1970),
         } mutableCopy];
         NSUInteger jIndex = journal.count;
         [journal addObject:jEntry];
         if (!CKSaveOperationJournal(journal, journalURL)) {
+            close(srcDirFd);
+            close(dstDirFd);
             [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: could not write operation journal before move.", nil)];
             [journal removeObjectAtIndex:jIndex];
-            continue;
+            break;
         }
 
-        // Atomic no-overwrite move (macOS RENAME_EXCL).
-        if (renamex_np(canonSrc.fileSystemRepresentation, dstPath.fileSystemRepresentation, RENAME_EXCL) != 0) {
-            int e = errno;
+        // Revalidate source identity immediately before renameatx_np (reduces race window;
+        // does not eliminate every theoretical TOCTOU race under concurrent privileged mutation).
+        struct stat preRenStat;
+        if (fstatat(srcDirFd, srcBase.fileSystemRepresentation, &preRenStat, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(preRenStat.st_mode) || preRenStat.st_nlink != 1 ||
+            preRenStat.st_ino != fdStat.st_ino || preRenStat.st_dev != fdStat.st_dev ||
+            preRenStat.st_size != fdStat.st_size) {
+            close(srcDirFd);
+            close(dstDirFd);
+            jEntry[@"status"] = @"failed";
+            jEntry[@"recovery_note"] = @"Source replaced immediately before rename.";
+            journal[jIndex] = jEntry;
+            if (!CKSaveOperationJournal(journal, journalURL)) {
+                [results addObject:CKMakeResult(op.opID, NO, @"failed",
+                                                @"Refused: source identity changed immediately before rename; journal update failed; stopping batch.",
+                                                nil)];
+                break;
+            }
+            [results addObject:CKMakeResult(op.opID, NO, @"failed", @"Refused: source identity changed immediately before rename.", nil)];
+            continue;
+        }
+        // Descriptor-relative atomic no-overwrite move (macOS renameatx_np RENAME_EXCL).
+        int renameRc = renameatx_np(srcDirFd, srcBase.fileSystemRepresentation,
+                                    dstDirFd, targetName.fileSystemRepresentation,
+                                    RENAME_EXCL);
+        int renameErr = errno;
+        struct stat postStat;
+        BOOL postOK = (renameRc == 0 &&
+                       fstatat(dstDirFd, targetName.fileSystemRepresentation, &postStat, AT_SYMLINK_NOFOLLOW) == 0 &&
+                       postStat.st_ino == fdStat.st_ino && postStat.st_dev == fdStat.st_dev);
+        int syncSrc = (renameRc == 0) ? fsync(srcDirFd) : 0;
+        int syncDst = (renameRc == 0) ? fsync(dstDirFd) : 0;
+        close(srcDirFd);
+        close(dstDirFd);
+        if (renameRc != 0) {
+            int e = renameErr;
             jEntry[@"status"] = @"failed";
             jEntry[@"errno"] = @(e);
             journal[jIndex] = jEntry;
@@ -488,6 +648,19 @@ NSArray<CKOperationResult *> *CKExecuteApprovedBatch(NSArray<CKPlannedOperation 
             }
             [results addObject:CKMakeResult(op.opID, NO, @"failed", msg, nil)];
             continue;
+        }
+        if (!postOK) {
+            [results addObject:CKMakeResult(op.opID, NO, @"failed",
+                                            @"Post-rename identity verification mismatch; journal left unresolved; stopping batch.",
+                                            dstPath)];
+            break;
+        }
+        if (syncSrc != 0 || syncDst != 0) {
+            // Preserve in_progress unresolved state when directory durability cannot be confirmed.
+            [results addObject:CKMakeResult(op.opID, NO, @"failed",
+                                            @"Directory fsync failed after rename; journal left unresolved; stopping batch.",
+                                            dstPath)];
+            break;
         }
 
         jEntry[@"status"] = @"completed";
@@ -532,32 +705,106 @@ static CKOperationResult *CKUndoEntryWithJournal(NSMutableArray<NSDictionary *> 
     if (!nowHash || ![nowHash isEqual:expectedHash]) {
         return CKMakeResult(opID, NO, @"failed", @"Undo refused: destination file content changed since move.", nil);
     }
+    NSString *dstBase = canonDst.lastPathComponent;
+    NSString *origBase = orig.lastPathComponent;
     NSString *origParent = orig.stringByDeletingLastPathComponent;
-    CKDestinationValidation *parentCheck = CKValidateDestinationURL([NSURL fileURLWithPath:origParent isDirectory:YES], workspaceRoot);
-    if (!parentCheck.valid || CKPathHasSymlinkComponent(orig)) {
-        return CKMakeResult(opID, NO, @"failed", @"Undo refused: original parent directory invalid or outside workspace.", nil);
+    int dstDirFd = -1, origDirFd = -1;
+    if (!CKOpenParentDirNoFollow(canonDst.stringByDeletingLastPathComponent, workspaceRoot, &dstDirFd) ||
+        !CKOpenParentDirNoFollow(origParent, workspaceRoot, &origDirFd)) {
+        if (dstDirFd >= 0) close(dstDirFd);
+        if (origDirFd >= 0) close(origDirFd);
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: parent directory descriptor verification failed.", nil);
+    }
+    struct stat dstDirStat, origDirStat;
+    if (fstat(dstDirFd, &dstDirStat) != 0 || fstat(origDirFd, &origDirStat) != 0 ||
+        dstDirStat.st_dev != origDirStat.st_dev) {
+        close(dstDirFd);
+        close(origDirFd);
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: cross-volume undo is disallowed.", nil);
+    }
+    int dstFd = openat(dstDirFd, dstBase.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (dstFd < 0) {
+        close(dstDirFd);
+        close(origDirFd);
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: moved file could not be opened safely via descriptor.", nil);
+    }
+    struct stat fdStat;
+    if (fstat(dstFd, &fdStat) != 0 || !S_ISREG(fdStat.st_mode) || fdStat.st_nlink != 1 ||
+        fdStat.st_dev != dstDirStat.st_dev || (uint64_t)fdStat.st_ino != expectedInode) {
+        close(dstFd);
+        close(dstDirFd);
+        close(origDirFd);
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: destination file identity or link count changed.", nil);
+    }
+    NSString *fdHash = CKSHA256OfFD(dstFd, 2 * 1024 * 1024);
+    close(dstFd);
+    if (!fdHash || ![fdHash isEqual:expectedHash]) {
+        close(dstDirFd);
+        close(origDirFd);
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: destination file content changed since move.", nil);
     }
     struct stat origStat;
-    if (lstat(orig.fileSystemRepresentation, &origStat) == 0) {
+    if (fstatat(origDirFd, origBase.fileSystemRepresentation, &origStat, AT_SYMLINK_NOFOLLOW) == 0) {
+        close(dstDirFd);
+        close(origDirFd);
         return CKMakeResult(opID, NO, @"failed", @"Undo refused: original path collision (file already exists).", nil);
     }
-    // Persist undo_in_progress BEFORE executing the atomic rename.
+    // Persist undo_in_progress BEFORE executing descriptor-relative atomic renameatx_np.
     entry[@"status"] = @"undo_in_progress";
     journal[entryIndex] = entry;
     if (!CKSaveOperationJournal(journal, journalURL)) {
+        close(dstDirFd);
+        close(origDirFd);
         entry[@"status"] = @"completed";
         journal[entryIndex] = entry;
         if (stopBatchOut) *stopBatchOut = YES;
         return CKMakeResult(opID, NO, @"failed", @"Undo refused: could not persist undo_in_progress to journal.", nil);
     }
-    if (renamex_np(canonDst.fileSystemRepresentation, orig.fileSystemRepresentation, RENAME_EXCL) != 0) {
-        int e = errno;
+    // Revalidate source identity immediately before undo renameatx_np.
+    struct stat preUndoStat;
+    if (fstatat(dstDirFd, dstBase.fileSystemRepresentation, &preUndoStat, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(preUndoStat.st_mode) || preUndoStat.st_nlink != 1 ||
+        preUndoStat.st_ino != fdStat.st_ino || preUndoStat.st_dev != fdStat.st_dev ||
+        preUndoStat.st_size != fdStat.st_size) {
+        close(dstDirFd);
+        close(origDirFd);
+        entry[@"status"] = @"completed";
+        journal[entryIndex] = entry;
+        if (!CKSaveOperationJournal(journal, journalURL)) {
+            if (stopBatchOut) *stopBatchOut = YES;
+            return CKMakeResult(opID, NO, @"failed",
+                                @"Undo refused: source identity changed immediately before rename; journal update failed; stopping batch.",
+                                nil);
+        }
+        return CKMakeResult(opID, NO, @"failed", @"Undo refused: source identity changed immediately before rename.", nil);
+    }
+    int rc = renameatx_np(dstDirFd, dstBase.fileSystemRepresentation,
+                          origDirFd, origBase.fileSystemRepresentation,
+                          RENAME_EXCL);
+    int re = errno;
+    struct stat postStat;
+    BOOL postOK = (rc == 0 &&
+                   fstatat(origDirFd, origBase.fileSystemRepresentation, &postStat, AT_SYMLINK_NOFOLLOW) == 0 &&
+                   postStat.st_ino == fdStat.st_ino && postStat.st_dev == fdStat.st_dev);
+    int syncDst = (rc == 0) ? fsync(dstDirFd) : 0;
+    int syncOrig = (rc == 0) ? fsync(origDirFd) : 0;
+    close(dstDirFd);
+    close(origDirFd);
+    if (rc != 0) {
         entry[@"status"] = @"completed";
         journal[entryIndex] = entry;
         if (!CKSaveOperationJournal(journal, journalURL) && stopBatchOut) {
             *stopBatchOut = YES;
         }
-        return CKMakeResult(opID, NO, @"failed", [NSString stringWithFormat:@"Undo failed (errno=%d).", e], nil);
+        return CKMakeResult(opID, NO, @"failed", [NSString stringWithFormat:@"Undo failed (errno=%d).", re], nil);
+    }
+    if (!postOK) {
+        if (stopBatchOut) *stopBatchOut = YES;
+        return CKMakeResult(opID, NO, @"failed", @"Post-undo identity verification mismatch; journal left unresolved.", orig);
+    }
+    if (syncDst != 0 || syncOrig != 0) {
+        if (stopBatchOut) *stopBatchOut = YES;
+        return CKMakeResult(opID, NO, @"failed", @"Directory fsync failed after undo; journal left unresolved.", orig);
     }
     entry[@"status"] = @"undone";
     journal[entryIndex] = entry;
@@ -581,6 +828,10 @@ CKOperationResult *CKUndoLastOperation(NSURL *workspaceRoot, NSURL *journalURL) 
         return CKMakeResult(@"", NO, @"failed",
                             [NSString stringWithFormat:@"Undo refused (fail-closed): %@", journalErr ?: @"journal corrupted."],
                             nil);
+    }
+    if (CKHasUnresolvedInArray(loaded)) {
+        CKReleaseJournalLock(lockFd);
+        return CKMakeResult(@"", NO, @"failed", @"Undo refused: unresolved interrupted transaction in journal; review/recover first.", nil);
     }
     NSMutableArray<NSDictionary *> *journal = [loaded mutableCopy];
     for (NSInteger i = (NSInteger)journal.count - 1; i >= 0; i--) {
@@ -607,6 +858,10 @@ NSArray<CKOperationResult *> *CKUndoLastBatch(NSURL *workspaceRoot, NSURL *journ
         return @[CKMakeResult(@"", NO, @"failed",
                               [NSString stringWithFormat:@"Undo batch refused (fail-closed): %@", journalErr ?: @"journal corrupted."],
                               nil)];
+    }
+    if (CKHasUnresolvedInArray(loaded)) {
+        CKReleaseJournalLock(lockFd);
+        return @[CKMakeResult(@"", NO, @"failed", @"Undo batch refused: unresolved interrupted transaction in journal; review/recover first.", nil)];
     }
     NSMutableArray<NSDictionary *> *journal = [loaded mutableCopy];
     NSString *targetBatch = nil;
