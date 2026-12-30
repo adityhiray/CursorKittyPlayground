@@ -165,6 +165,72 @@ static BOOL CKSafeBasenameWithExt(NSString *name, NSString *ext) {
     return [name.pathExtension.lowercaseString isEqual:ext.lowercaseString];
 }
 
+static NSString * _Nullable CKDetectCSVStructure(NSString *filename,
+                                                 NSString *text,
+                                                 NSInteger *boostOut,
+                                                 NSString * _Nullable * _Nullable cueOut) {
+    NSString *ext = filename.pathExtension.lowercaseString ?: @"";
+    if (![ext isEqual:@"csv"]) return nil;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *trim = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (trim.length > 0 && ![trim containsString:@"CURSORKITTY_SYNTHETIC_DOCUMENT_V1"]) {
+            [lines addObject:trim];
+        }
+    }
+    if (lines.count < 2) return nil;
+    NSString *header = lines[0].lowercaseString;
+    NSString *delim = @",";
+    NSUInteger commaCnt = [header componentsSeparatedByString:@","].count - 1;
+    NSUInteger semiCnt = [header componentsSeparatedByString:@";"].count - 1;
+    NSUInteger tabCnt = [header componentsSeparatedByString:@"\t"].count - 1;
+    if (semiCnt > commaCnt && semiCnt >= tabCnt) delim = @";";
+    else if (tabCnt > commaCnt && tabCnt > semiCnt) delim = @"\t";
+    NSArray<NSString *> *cols = [header componentsSeparatedByString:delim];
+    if (cols.count < 2) return nil;
+
+    NSRegularExpression *numRe = [NSRegularExpression regularExpressionWithPattern:@"(?:^|[,;\\t])\\s*-?\\d+(?:[.,]\\d{1,2})?\\s*(?:$|[,;\\t])" options:0 error:nil];
+    BOOL hasNumRow = NO;
+    for (NSUInteger i = 1; i < MIN(lines.count, 6); i++) {
+        if ([numRe firstMatchInString:lines[i] options:0 range:NSMakeRange(0, lines[i].length)] != nil) {
+            hasNumRow = YES;
+            break;
+        }
+    }
+    NSInteger finHits = 0, travelHits = 0;
+    BOOL hasInvoice = NO;
+    for (NSString *rawCol in cols) {
+        NSString *c = [rawCol stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\" "]];
+        for (NSString *tok in @[@"amount", @"cost", @"price", @"total", @"subtotal", @"tax", @"vat",
+                                @"qty", @"quantity", @"eur", @"usd", @"debit", @"credit", @"balance",
+                                @"budget", @"planned", @"actual", @"spent", @"expense", @"invoice",
+                                @"payment", @"refund", @"item", @"category"]) {
+            if ([c containsString:tok]) {
+                finHits++;
+                if ([tok isEqual:@"invoice"] || [c containsString:@"unit price"]) hasInvoice = YES;
+                break;
+            }
+        }
+        for (NSString *tok in @[@"flight", @"hotel", @"departure", @"arrival", @"check-in", @"check-out", @"airport", @"booking"]) {
+            if ([c containsString:tok]) {
+                travelHits++;
+                break;
+            }
+        }
+    }
+    if (hasNumRow && finHits >= 2) {
+        if (boostOut) *boostOut = 3;
+        if (cueOut) *cueOut = hasInvoice ? @"csv_invoice_table" : @"csv_expense_table";
+        return @"finance";
+    }
+    if (travelHits >= 2) {
+        if (boostOut) *boostOut = 3;
+        if (cueOut) *cueOut = @"csv_travel_table";
+        return @"travel";
+    }
+    return nil;
+}
+
 static void CKScoreText(NSString *text,
                         NSMutableDictionary<NSString *, NSNumber *> *scoresOut,
                         NSMutableDictionary<NSString *, NSArray<NSString *> *> *matchedOut) {
@@ -282,6 +348,48 @@ CKSignalAnalysis *CKAnalyzeSignals(NSString *filename, NSString *text) {
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *matched = [NSMutableDictionary dictionary];
     CKScoreText(cleanText, scores, matched);
 
+    // Lightweight CSV structural recognition.
+    NSInteger csvBoost = 0;
+    NSString *csvCue = nil;
+    NSString *csvGroup = CKDetectCSVStructure(filename, cleanText, &csvBoost, &csvCue);
+    if (csvGroup && csvBoost > 0) {
+        scores[csvGroup] = @(scores[csvGroup].integerValue + csvBoost);
+        NSMutableArray *list = [NSMutableArray arrayWithObject:csvCue ?: @"csv_table"];
+        if (matched[csvGroup]) [list addObjectsFromArray:matched[csvGroup]];
+        matched[csvGroup] = list;
+    }
+
+    // Distinguish document purpose from subject matter (academic assignments containing SQL/Python/finance).
+    NSString *lowerClean = cleanText.lowercaseString ?: @"";
+    NSInteger purposeHits = 0;
+    for (NSString *kw in @[@"assignment", @"homework", @"coursework", @"problem set", @"lab report",
+                           @"rubric", @"syllabus", @"submission", @"submit", @"due date", @"grading",
+                           @"student id", @"professor", @"lecture", @"midterm", @"final exam",
+                           @"dissertation", @"thesis", @"course plan", @"research paper",
+                           @"literature review", @"bibliography", @"abstract", @"methodology",
+                           @"peer-reviewed", @"arxiv", @"doi", @"et al", @"weighted",
+                           @"semester", @"module", @"exam", @"exercise"]) {
+        if ([kw containsString:@" "]) {
+            if ([lowerClean containsString:kw]) purposeHits++;
+        } else {
+            NSString *pat = [NSString stringWithFormat:@"\\b%@\\b", [NSRegularExpression escapedPatternForString:kw]];
+            NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pat options:0 error:nil];
+            if ([re firstMatchInString:lowerClean options:0 range:NSMakeRange(0, lowerClean.length)] != nil) purposeHits++;
+        }
+    }
+    BOOL hasOtherStrong = NO;
+    for (NSString *g in scores) {
+        if (![g isEqual:@"academic"] && ![g isEqual:@"programming"] &&
+            ![g isEqual:@"finance"] && ![g isEqual:@"misc"] && scores[g].integerValue >= 2) {
+            hasOtherStrong = YES;
+            break;
+        }
+    }
+    BOOL academicDominant = (purposeHits >= 2 && !hasOtherStrong);
+    if (academicDominant) {
+        scores[@"academic"] = @(scores[@"academic"].integerValue + 3);
+    }
+
     NSArray<NSString *> *ordered = [scores.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         NSInteger sa = scores[a].integerValue;
         NSInteger sb = scores[b].integerValue;
@@ -306,6 +414,11 @@ CKSignalAnalysis *CKAnalyzeSignals(NSString *filename, NSString *text) {
         NSInteger threshold = MAX(2, (NSInteger)floor((double)c0 * 0.6));
         if (c1 >= threshold) conflict = YES;
     }
+    if (conflict && academicDominant && [topGroup isEqual:@"academic"] &&
+        competitors.count == 2 &&
+        ([runnerUp isEqual:@"programming"] || [runnerUp isEqual:@"finance"])) {
+        conflict = NO;
+    }
     // Only treat genuinely short/garbled text as insufficient. Longer readable
     // prose with zero keyword hits is a weak semantic signal eligible for LLM
     // in Smart and Deep Analysis modes.
@@ -315,7 +428,8 @@ CKSignalAnalysis *CKAnalyzeSignals(NSString *filename, NSString *text) {
 
     NSString *strongMatch = nil;
     if (!insufficient && !conflict && topGroup != nil && topScore >= 2) {
-        if (runnerScore == 0 || topScore >= runnerScore * 2) {
+        if (runnerScore == 0 || topScore >= runnerScore * 2 ||
+            (academicDominant && [topGroup isEqual:@"academic"] && ([runnerUp isEqual:@"programming"] || [runnerUp isEqual:@"finance"]))) {
             strongMatch = topGroup;
         }
     }
@@ -549,6 +663,10 @@ CKClassificationResult *CKCombineClassification(NSString *originalFilename,
                     res.category = @"Needs review";
                     res.suggestedFolder = @"Needs review";
                     res.decisionSource = @"hybrid_disagreement";
+                    res.summary = [NSString stringWithFormat:@"Deterministic: %@/%@ (%@) | LLM: %@/%@ | Disagreement: conflicting categories; manual review required.",
+                                   sigCat, sigFolder, [signals.topKeywords componentsJoinedByString:@", "], llmCat, llmFolder];
+                    CKApplyFilenamePolicy(res, originalFilename, ext, nil, signals);
+                    return res;
                 }
             }
             res.summary = llmSummary;
@@ -559,7 +677,7 @@ CKClassificationResult *CKCombineClassification(NSString *originalFilename,
         // Weak/neutral keyword signals: require explicit review of LLM-only classifications.
         res.category = @"Needs review";
         res.suggestedFolder = @"Needs review";
-        res.summary = [NSString stringWithFormat:@"Weak evidence — LLM suggested %@/%@: %@",
+        res.summary = [NSString stringWithFormat:@"Deterministic: insufficient cues | LLM: %@/%@ (%@) | Weak evidence; manual review required.",
                        llmCat, llmFolder, llmSummary ?: @""];
         res.decisionSource = @"weak_evidence_needs_review";
         CKApplyFilenamePolicy(res, originalFilename, ext, nil, signals);

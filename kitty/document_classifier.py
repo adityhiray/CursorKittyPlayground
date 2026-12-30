@@ -143,6 +143,45 @@ class SignalAnalysis:
         return "Needs review"
 
 
+ACADEMIC_PURPOSE_CUES = (
+    "assignment", "homework", "coursework", "problem set", "lab report",
+    "rubric", "syllabus", "submission", "submit", "due date", "grading",
+    "student id", "professor", "lecture", "midterm", "final exam",
+    "dissertation", "thesis", "course plan", "research paper",
+    "literature review", "bibliography", "abstract", "methodology",
+    "peer-reviewed", "peer reviewed", "arxiv", "doi", "et al", "weighted",
+    "semester", "module", "exam", "exercise",
+)
+
+
+def _detect_csv_structure(filename: str, text: str) -> tuple[str | None, int, str | None]:
+    """Lightweight structural recognition for tabular CSV/TSV content."""
+    ext = filename.rsplit(".", 1)[-1].casefold() if "." in filename else ""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and "CURSORKITTY_SYNTHETIC_DOCUMENT_V1" not in ln]
+    if ext != "csv" or len(lines) < 2:
+        return None, 0, None
+    header = lines[0].casefold()
+    delim = ";" if header.count(";") > header.count(",") else ("\t" if header.count("\t") > header.count(",") else ",")
+    cols = [c.strip().strip('"') for c in header.split(delim)]
+    col_set = set(cols)
+    if len(cols) < 2:
+        return None, 0, None
+    has_numeric_row = any(bool(re.search(r"(?:^|[,;\t])\s*-?\d+(?:[.,]\d{1,2})?\s*(?:$|[,;\t])", ln)) for ln in lines[1:6])
+    fin_cols = {"amount", "cost", "price", "total", "subtotal", "tax", "vat", "qty", "quantity",
+                "eur", "usd", "debit", "credit", "balance", "budget", "planned", "actual", "spent",
+                "expense", "unit price", "line item", "invoice", "payment", "refund", "item", "category"}
+    travel_cols = {"flight", "hotel", "departure", "arrival", "check-in", "check-out",
+                   "airport", "origin", "destination", "booking", "pnr", "airline"}
+    fin_hits = sum(1 for c in col_set if c in fin_cols or any(k in c for k in ("amount", "price", "cost", "total", "budget", "expense", "invoice", "tax", "vat")))
+    travel_hits = sum(1 for c in col_set if c in travel_cols or any(k in c for k in ("flight", "hotel", "departure", "arrival")))
+    if has_numeric_row and fin_hits >= 2:
+        cue = "csv_invoice_table" if any("invoice" in c or "unit price" in c for c in col_set) else "csv_expense_table"
+        return "finance", 3, cue
+    if travel_hits >= 2:
+        return "travel", 3, "csv_travel_table"
+    return None, 0, None
+
+
 def _score_text(text: str) -> tuple[dict[str, int], dict[str, list[str]]]:
     lower = text.casefold()
     scores: dict[str, int] = {}
@@ -227,6 +266,26 @@ def analyze_signals(filename: str, text: str) -> SignalAnalysis:
     insufficient = len(clean_text) < 15 or len(words) < 3
 
     scores, matched = _score_text(clean_text)
+
+    # Lightweight CSV/tabular structural recognition.
+    csv_group, csv_boost, csv_cue = _detect_csv_structure(filename, clean_text)
+    if csv_group is not None and csv_boost > 0:
+        scores[csv_group] = scores.get(csv_group, 0) + csv_boost
+        matched.setdefault(csv_group, []).insert(0, csv_cue or "csv_table")
+
+    # Distinguish document purpose from subject matter:
+    # Academic assignments/papers containing SQL, Python, or financial terms
+    # should be categorized by their academic purpose.
+    lower_clean = clean_text.casefold()
+    purpose_hits = sum(
+        1 for kw in ACADEMIC_PURPOSE_CUES
+        if (kw in lower_clean if " " in kw else bool(re.search(rf"\b{re.escape(kw)}\b", lower_clean)))
+    )
+    other_strong_groups = [g for g, s in scores.items() if g not in ("academic", "programming", "finance", "misc") and s >= 2]
+    academic_dominant = purpose_hits >= 2 and not other_strong_groups
+    if academic_dominant:
+        scores["academic"] = scores.get("academic", 0) + 3
+
     ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
     top_group = ordered[0][0] if ordered else None
     top_score = ordered[0][1] if ordered else 0
@@ -234,6 +293,7 @@ def analyze_signals(filename: str, text: str) -> SignalAnalysis:
     runner_up_score = ordered[1][1] if len(ordered) > 1 else 0
 
     # Treat competing non-misc groups with substantial overlapping evidence as conflict.
+    # Exception: explicit academic purpose dominates subject-matter terms (e.g. SQL/Python/finance assignment).
     meaningful_competitors = [
         (g, s) for g, s in ordered
         if g != "misc" and s >= 2
@@ -242,6 +302,10 @@ def analyze_signals(filename: str, text: str) -> SignalAnalysis:
         len(meaningful_competitors) >= 2
         and meaningful_competitors[1][1] >= max(2, int(meaningful_competitors[0][1] * 0.6))
     )
+    if (conflict and academic_dominant and top_group == "academic"
+            and len(meaningful_competitors) == 2
+            and runner_up_group in ("programming", "finance")):
+        conflict = False
     # Only treat genuinely short/garbled text as insufficient. Longer readable
     # prose with zero keyword hits is a weak semantic signal (eligible for LLM
     # in Smart/Deep modes!).
@@ -251,7 +315,7 @@ def analyze_signals(filename: str, text: str) -> SignalAnalysis:
 
     strong_match = None
     if not insufficient and not conflict and top_group is not None and top_score >= 2:
-        if runner_up_score == 0 or top_score >= runner_up_score * 2:
+        if runner_up_score == 0 or top_score >= runner_up_score * 2 or (academic_dominant and top_group == "academic" and runner_up_group in ("programming", "finance")):
             strong_match = top_group
 
     fn_misleading = bool(
@@ -435,13 +499,22 @@ def combine_classification(
             if top_score >= 3 and runner_score == 0:
                 name = suggest_safe_filename(original_filename, ext, llm_proposal.suggested_filename, signals, sig_cat)
                 return DocumentProposal(llm_proposal.summary, sig_cat, name, sig_folder), "hybrid_dominant_signal"
-            # Otherwise genuine disagreement -> fail safe to Needs review.
+            # Otherwise genuine disagreement -> fail safe to Needs review with separate breakdown.
             name = suggest_safe_filename(original_filename, ext, None, signals, "Needs review")
-            return DocumentProposal(llm_proposal.summary, "Needs review", name, "Needs review"), "hybrid_disagreement"
+            disagree = (
+                f"Deterministic: {sig_cat}/{sig_folder} ({', '.join(signals.top_keywords)}) | "
+                f"LLM: {llm_proposal.category}/{llm_proposal.suggested_folder} | "
+                "Disagreement: conflicting categories; manual review required."
+            )
+            return DocumentProposal(disagree[:240], "Needs review", name, "Needs review"), "hybrid_disagreement"
 
         # Weak/neutral keyword signals: require explicit review of LLM-only classifications.
         name = suggest_safe_filename(original_filename, ext, None, signals, "Needs review")
-        review_summary = f"Weak evidence — LLM suggested {llm_proposal.category}/{llm_proposal.suggested_folder}: {llm_proposal.summary}"
+        review_summary = (
+            f"Deterministic: insufficient cues | "
+            f"LLM: {llm_proposal.category}/{llm_proposal.suggested_folder} ({llm_proposal.summary}) | "
+            "Weak evidence; manual review required."
+        )
         return DocumentProposal(review_summary[:240], "Needs review", name, "Needs review"), "weak_evidence_needs_review"
 
     # 3. Malformed/unavailable LLM output: fall back only to strong unambiguous content signals.
