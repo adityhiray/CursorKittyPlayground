@@ -12,9 +12,10 @@ python -m unittest discover -s tests
 ```
 Use the paw icon in the menu bar to choose Play & explore, Chase cursor, Rest here, Hide kitten, Reset onto nearest platform, Talk to Kitty, or Quit. The panel is click-through and polls window metadata four times per second while visible with no screen capture or telemetry by default.
 
-## Controlled File Organizer (`CursorKittyFileOrganizer.app`, v0.9)
+## Controlled File Organizer (`CursorKittyFileOrganizer.app`, v0.10)
 A separate, ad-hoc signed, App-Sandboxed utility with **only** these entitlements:
 - `com.apple.security.app-sandbox = true`
+- `com.apple.security.files.bookmarks.app-scope = true`
 - `com.apple.security.files.user-selected.read-write = true`
 
 It has **zero network entitlements**, **zero LLM integration**, **zero XPC services**, and **zero shell execution**.
@@ -59,8 +60,14 @@ open file_organizer/build/CursorKittyFileOrganizer.app
   - The main Python desktop companion (`kitty/`) is not independently network-sandboxed.
 - **Document Assistant (`document_assistant/`)**: Separate read-only sandboxed app (`user-selected.read-only`) with embedded sandboxed `KittyAIWorkerXPC.xpc` (no network/file entitlements) running local Qwen3 1.7B Q4_K_M CPU-only with a 1.5 GiB system memory reserve. Live LLM tests require sufficient free memory (`CURSORKITTY_TEST_LLAMA=1`).
 
-## Planned for v0.10 (Not Yet Implemented)
-- **Persistent directory authorization** (e.g., sandbox-compatible security-scoped bookmarks) to retain approved workspace access across application restarts. In v0.9, authorization is **session-scoped only**.
+## Persistent Directory Authorization (v0.10)
+- **Explicit Opt-In Only**: Authorizing a folder during Apply is **session-only by default**. To persist access across restarts, either check *"Remember this disposable workspace across restarts (optional)"* in the native folder picker or add it explicitly via **Authorized Folders…**.
+- **No Startup Scanning**: Stored bookmarks are validated on enable/use (resolution, scoped access, local/non-symlink/non-system checks, canonical path, directory `inode`/`device`/volume UUID, and `.cursorkitty-disposable-workspace` marker) without enumerating or reading any documents.
+- **Management & Revocation**: **Authorized Folders…** displays stored folder statuses (`Authorized`, `Stale`, `Identity mismatch`, `Relocated`, `Missing marker`, `Unavailable`, `Invalid`) and supports adding, revoking a single entry, or revoking all entries. Revocation persists first (never reporting success if the store write fails), releases active scoped access, and clears pending approvals.
+- **Duplicate/Overlap Protection**: Duplicate paths, matching directory identities, and overlapping parent/child workspace authorizations are rejected.
+- **Private Bounded Store**: Saved inside the app sandbox at `authorized-workspaces.plist` (XML plist, `0600`, private `O_CREAT|O_EXCL` atomic write + `fsync`, bounded descriptor-based read, max 16 entries / 64 KiB, strict schema/identity/duplicate/overlap validation on both load and save, fail-closed on corruption with no silent overwrite). Stale concurrent instances reload disk state before mutating so revoked entries cannot be resurrected. Diagnostic CLI bookmark helpers refuse to operate on the production store.
+- **Unsaved Edit Protection**: Editing a filename or destination disables Apply, blocks row switching and checkbox toggles until `Update Selection` (or Enter in Filename) is applied, and retains the selected row afterward. Pressing Enter never triggers Apply.
+- **Ad-Hoc Rebuild Caveat**: Cross-process persistence and revocation succeeded for the disposable workspace inside the app container (and remained resolvable after an ad-hoc rebuild in that test), but external user-selected folder bookmarks on macOS may become invalid when an ad-hoc rebuild changes the binary signature hash; if that occurs, the entry is marked invalid/stale and requires explicit re-authorization. A stable signing identity (e.g. Apple Development certificate) is recommended for long-term persistence across rebuilds.
 
 ## Verification
 ```bash

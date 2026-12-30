@@ -1,4 +1,4 @@
-"""Build and ad-hoc sign the separate sandboxed CursorKittyFileOrganizer.app (v0.9)."""
+"""Build and ad-hoc sign the separate sandboxed CursorKittyFileOrganizer.app (v0.10)."""
 from pathlib import Path
 import plistlib
 import re
@@ -15,6 +15,7 @@ BUNDLE_ID = "local.cursorkitty.fileorganizer"
 
 ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
+    "com.apple.security.files.bookmarks.app-scope": True,
     "com.apple.security.files.user-selected.read-write": True,
 }
 
@@ -61,8 +62,8 @@ def build():
         "CFBundleName": "CursorKittyFileOrganizer",
         "CFBundleExecutable": "CursorKittyFileOrganizer",
         "CFBundlePackageType": "APPL",
-        "CFBundleVersion": "9",
-        "CFBundleShortVersionString": "0.9.0",
+        "CFBundleVersion": "10",
+        "CFBundleShortVersionString": "0.10.0",
         "LSApplicationCategoryType": "public.app-category.utilities",
         "NSHighResolutionCapable": True,
     }))

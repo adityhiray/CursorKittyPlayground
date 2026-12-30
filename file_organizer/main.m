@@ -1,12 +1,14 @@
 /*
- * CursorKittyFileOrganizer — Separate Sandboxed Controlled File Organizer (v0.9)
+ * CursorKittyFileOrganizer — Separate Sandboxed Controlled File Organizer (v0.10)
  *
  * Entitlements ONLY:
  *   - com.apple.security.app-sandbox = true
+ *   - com.apple.security.files.bookmarks.app-scope = true
  *   - com.apple.security.files.user-selected.read-write = true
  *
  * Zero network entitlements, zero LLM integration, zero XPC services,
  * zero shell execution. Unified file/folder discovery (TXT/CSV/JSON as data).
+ * Persistent directory authorization is explicit opt-in and disposable-only.
  */
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -15,6 +17,8 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <netinet/in.h>
+#import <pwd.h>
+#import <sys/file.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -26,6 +30,8 @@
 
 static const NSUInteger CKMaxProposalCount = 64;
 static const NSUInteger CKMaxDocFileBytes = 64 * 1024;
+static const NSUInteger CKMaxAuthorizedWorkspaces = 16;
+static const NSUInteger CKMaxBookmarkStoreBytes = 64 * 1024;
 
 static NSSet<NSString *> *CKAllowedExtensions(void) {
     return [NSSet setWithArray:@[@"txt", @"csv", @"json"]];
@@ -56,10 +62,20 @@ static BOOL CKIsBroadOrSystemDirectory(NSString *path) {
     for (NSString *prefix in @[@"/System/", @"/usr/", @"/bin/", @"/sbin/", @"/etc/"]) {
         if ([std hasPrefix:prefix]) return YES;
     }
-    NSString *home = NSHomeDirectory().stringByStandardizingPath;
-    if ([std isEqual:home]) return YES;
-    for (NSString *sub in @[@"Desktop", @"Documents", @"Downloads", @"Library", @"Pictures", @"Movies", @"Music"]) {
-        if ([std isEqual:[home stringByAppendingPathComponent:sub]]) return YES;
+    NSMutableSet<NSString *> *homes = [NSMutableSet set];
+    NSString *nsHome = NSHomeDirectory().stringByStandardizingPath;
+    if (nsHome.length) [homes addObject:nsHome];
+    // Inside App Sandbox, NSHomeDirectory() returns the container Data dir; also check real pw_dir.
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_dir && *pw->pw_dir) {
+        NSString *realHome = [NSString stringWithUTF8String:pw->pw_dir].stringByStandardizingPath;
+        if (realHome.length) [homes addObject:realHome];
+    }
+    for (NSString *home in homes) {
+        if ([std isEqual:home]) return YES;
+        for (NSString *sub in @[@"Desktop", @"Documents", @"Downloads", @"Library", @"Pictures", @"Movies", @"Music"]) {
+            if ([std isEqual:[home stringByAppendingPathComponent:sub]]) return YES;
+        }
     }
     return NO;
 }
@@ -316,11 +332,528 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
     return YES;
 }
 
-@interface CKFileOrganizerApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@interface CKAuthorizedWorkspace : NSObject
+@property(nonatomic, copy) NSString *wsID;
+@property(nonatomic, copy) NSString *displayName;
+@property(nonatomic, copy) NSString *storedPath;
+@property(nonatomic, copy) NSString *volumeUUID;
+@property(nonatomic) uint64_t inode;
+@property(nonatomic) uint64_t device;
+@property(nonatomic, copy) NSData *bookmarkData;
+@property(nonatomic) double createdAt;
+@property(nonatomic) double lastVerifiedAt;
+// Runtime-only validation state (not persisted):
+@property(nonatomic, copy) NSString *status;
+@property(nonatomic, copy) NSString *detail;
+@property(nonatomic, strong, nullable) NSURL *resolvedURL;
+@property(nonatomic) BOOL scopedActive;
+@end
+
+@implementation CKAuthorizedWorkspace
+@end
+
+static NSString *CKCanonicalDirPath(NSString *path) {
+    if (!path.length) return @"";
+    char buf[PATH_MAX];
+    if (realpath(path.fileSystemRepresentation, buf)) {
+        return [NSString stringWithUTF8String:buf];
+    }
+    return path.stringByStandardizingPath;
+}
+
+static BOOL CKPathsOverlap(NSString *pathA, NSString *pathB) {
+    NSString *a = pathA.stringByStandardizingPath;
+    NSString *b = pathB.stringByStandardizingPath;
+    if (!a.length || !b.length) return NO;
+    if ([a isEqual:b]) return YES;
+    NSString *aPfx = [a hasSuffix:@"/"] ? a : [a stringByAppendingString:@"/"];
+    NSString *bPfx = [b hasSuffix:@"/"] ? b : [b stringByAppendingString:@"/"];
+    return [a hasPrefix:bPfx] || [b hasPrefix:aPfx];
+}
+
+static void CKStopWorkspaceScopeIfActive(CKAuthorizedWorkspace *rec) {
+    if (rec && rec.scopedActive && rec.resolvedURL) {
+        [rec.resolvedURL stopAccessingSecurityScopedResource];
+        rec.scopedActive = NO;
+    }
+}
+
+static NSString * _Nullable CKReadVolumeUUID(NSURL *url) {
+    NSString *uuid = nil;
+    [url getResourceValue:&uuid forKey:NSURLVolumeUUIDStringKey error:nil];
+    return [uuid isKindOfClass:NSString.class] ? uuid : @"";
+}
+
+static CKAuthorizedWorkspace * _Nullable CKCreateAuthorizedWorkspaceRecord(NSURL *url, NSString **errorOut) {
+    NSString *reason = nil;
+    if (!CKIsVerifiedDisposableWorkspace(url, &reason)) {
+        if (errorOut) *errorOut = reason ?: @"Directory is not a verified disposable workspace.";
+        return nil;
+    }
+    NSString *canon = CKCanonicalDirPath(url.path);
+    struct stat st;
+    if (lstat(canon.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (errorOut) *errorOut = @"Could not inspect directory identity safely.";
+        return nil;
+    }
+    NSError *bmErr = nil;
+    NSData *bmData = [url bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
+                   includingResourceValuesForKeys:nil
+                                    relativeToURL:nil
+                                            error:&bmErr];
+    if (!bmData || bmData.length == 0) {
+        if (errorOut) *errorOut = bmErr.localizedDescription ?: @"Could not create security-scoped bookmark.";
+        return nil;
+    }
+    double now = [[NSDate date] timeIntervalSince1970];
+    CKAuthorizedWorkspace *rec = [[CKAuthorizedWorkspace alloc] init];
+    rec.wsID = [NSUUID UUID].UUIDString;
+    rec.displayName = canon.lastPathComponent.length ? canon.lastPathComponent : @"Workspace";
+    rec.storedPath = canon;
+    rec.volumeUUID = CKReadVolumeUUID(url) ?: @"";
+    rec.inode = (uint64_t)st.st_ino;
+    rec.device = (uint64_t)st.st_dev;
+    rec.bookmarkData = bmData;
+    rec.createdAt = now;
+    rec.lastVerifiedAt = now;
+    rec.status = @"Authorized";
+    rec.detail = @"Verified disposable workspace.";
+    rec.resolvedURL = url;
+    rec.scopedActive = NO;
+    return rec;
+}
+
+static BOOL CKResolveAndVerifyAuthorizedWorkspace(CKAuthorizedWorkspace *rec, BOOL startScoped) {
+    if (!rec || !rec.bookmarkData.length) {
+        if (rec) {
+            rec.status = @"Invalid";
+            rec.detail = @"Bookmark data is empty or missing.";
+            rec.resolvedURL = nil;
+        }
+        return NO;
+    }
+    CKStopWorkspaceScopeIfActive(rec);
+    rec.resolvedURL = nil;
+
+    BOOL isStale = NO;
+    NSError *resErr = nil;
+    NSURL *url = [NSURL URLByResolvingBookmarkData:rec.bookmarkData
+                                           options:NSURLBookmarkResolutionWithSecurityScope
+                                     relativeToURL:nil
+                               bookmarkDataIsStale:&isStale
+                                             error:&resErr];
+    if (!url || resErr != nil) {
+        rec.status = @"Invalid";
+        rec.detail = resErr.localizedDescription ?: @"Bookmark could not be resolved (re-authorization required).";
+        return NO;
+    }
+    if (isStale) {
+        rec.status = @"Stale";
+        rec.detail = @"Bookmark is stale; explicit re-authorization is required.";
+        return NO;
+    }
+    BOOL didStart = NO;
+    if (startScoped) {
+        didStart = [url startAccessingSecurityScopedResource];
+        if (!didStart) {
+            rec.status = @"Unavailable";
+            rec.detail = @"Could not acquire security-scoped access to the directory.";
+            return NO;
+        }
+    }
+    if (CKIsBroadOrSystemDirectory(url.path) || !CKIsConfidentlyLocalPath(url.path) || CKPathHasSymlinkComponent(url.path)) {
+        if (didStart) [url stopAccessingSecurityScopedResource];
+        rec.status = @"Invalid";
+        rec.detail = @"Resolved directory violates local, non-symlink, non-system safety rules.";
+        return NO;
+    }
+    struct stat st;
+    if (lstat(url.path.fileSystemRepresentation, &st) != 0) {
+        if (didStart) [url stopAccessingSecurityScopedResource];
+        rec.status = @"Unavailable";
+        rec.detail = [NSString stringWithFormat:@"Directory is unavailable (errno=%d: %s).", errno, strerror(errno)];
+        return NO;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (didStart) [url stopAccessingSecurityScopedResource];
+        rec.status = @"Invalid";
+        rec.detail = @"Resolved target is no longer a directory.";
+        return NO;
+    }
+    NSString *canon = CKCanonicalDirPath(url.path);
+    NSString *storedStd = rec.storedPath.stringByStandardizingPath;
+    if (![canon isEqual:storedStd]) {
+        if (didStart) [url stopAccessingSecurityScopedResource];
+        rec.status = @"Relocated";
+        rec.detail = [NSString stringWithFormat:@"Directory moved from %@ to %@; explicit re-authorization required.", storedStd, canon];
+        return NO;
+    }
+    if ((uint64_t)st.st_ino != rec.inode || (uint64_t)st.st_dev != rec.device) {
+        if (didStart) [url stopAccessingSecurityScopedResource];
+        rec.status = @"Identity mismatch";
+        rec.detail = @"Directory was replaced (inode/device changed); explicit re-authorization required.";
+        return NO;
+    }
+    if (rec.volumeUUID.length > 0) {
+        NSString *curVol = CKReadVolumeUUID(url) ?: @"";
+        if (curVol.length > 0 && ![curVol isEqual:rec.volumeUUID]) {
+            if (didStart) [url stopAccessingSecurityScopedResource];
+            rec.status = @"Identity mismatch";
+            rec.detail = @"Volume UUID changed; explicit re-authorization required.";
+            return NO;
+        }
+    }
+    NSString *wsReason = nil;
+    if (!CKIsVerifiedDisposableWorkspace(url, &wsReason)) {
+        if (didStart) [url stopAccessingSecurityScopedResource];
+        rec.status = @"Missing marker";
+        rec.detail = wsReason ?: @"Disposable-workspace marker is missing or invalid.";
+        return NO;
+    }
+    rec.resolvedURL = url;
+    rec.scopedActive = didStart;
+    rec.lastVerifiedAt = [[NSDate date] timeIntervalSince1970];
+    rec.status = @"Authorized";
+    rec.detail = @"Verified disposable workspace.";
+    return YES;
+}
+
+static NSArray<CKAuthorizedWorkspace *> * _Nullable CKLoadAuthorizedWorkspaces(NSURL *storeURL,
+                                                                               BOOL *corruptOut,
+                                                                               NSString **errorOut) {
+    if (corruptOut) *corruptOut = NO;
+    if (!storeURL || !storeURL.isFileURL) {
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = @"Invalid bookmark store URL.";
+        return nil;
+    }
+    // Bounded single-descriptor read (O_NOFOLLOW | O_NONBLOCK, regular single-link file <= 64 KiB).
+    int fd = open(storeURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) return @[];
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not open authorization store safely (errno=%d: %s).", errno, strerror(errno)];
+        return nil;
+    }
+    struct stat before;
+    if (fstat(fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_nlink != 1 ||
+        before.st_uid != getuid() || (before.st_mode & 0077) != 0 ||
+        before.st_size < 0 || (uint64_t)before.st_size > CKMaxBookmarkStoreBytes) {
+        close(fd);
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = @"Authorization store failed regular-file, ownership, permission (0600), or 64 KiB check.";
+        return nil;
+    }
+    NSMutableData *buf = [NSMutableData dataWithCapacity:(NSUInteger)before.st_size];
+    uint8_t chunk[4096];
+    ssize_t n;
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        if (buf.length + (NSUInteger)n > CKMaxBookmarkStoreBytes) {
+            close(fd);
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization store grew past 64 KiB limit during read.";
+            return nil;
+        }
+        [buf appendBytes:chunk length:(NSUInteger)n];
+    }
+    int readErr = errno;
+    struct stat after;
+    int afterOK = fstat(fd, &after);
+    close(fd);
+    if (n < 0 || afterOK != 0 || after.st_ino != before.st_ino || after.st_dev != before.st_dev ||
+        after.st_size != before.st_size || after.st_nlink != 1) {
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Authorization store read error or concurrent modification (errno=%d).", readErr];
+        return nil;
+    }
+    NSData *data = [buf copy];
+    if (data.length == 0) {
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = @"Authorization store is empty.";
+        return nil;
+    }
+    id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil];
+    if (![obj isKindOfClass:NSArray.class]) {
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = @"Authorization store root must be an array.";
+        return nil;
+    }
+    NSArray *arr = (NSArray *)obj;
+    if (arr.count > CKMaxAuthorizedWorkspaces) {
+        if (corruptOut) *corruptOut = YES;
+        if (errorOut) *errorOut = @"Authorization store exceeds maximum entry count (16).";
+        return nil;
+    }
+    NSSet *expectedKeys = [NSSet setWithArray:@[
+        @"id", @"display_name", @"stored_path", @"volume_uuid",
+        @"inode", @"device", @"bookmark_data", @"created_at", @"last_verified_at",
+    ]];
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenIdents = [NSMutableSet set];
+    NSMutableArray<CKAuthorizedWorkspace *> *out = [NSMutableArray array];
+    for (id item in arr) {
+        if (![item isKindOfClass:NSDictionary.class]) {
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization entry must be a dictionary.";
+            return nil;
+        }
+        NSDictionary *d = (NSDictionary *)item;
+        if (![[NSSet setWithArray:d.allKeys ?: @[]] isEqual:expectedKeys]) {
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization entry has missing or unexpected fields.";
+            return nil;
+        }
+        if (![d[@"id"] isKindOfClass:NSString.class] ||
+            ![d[@"display_name"] isKindOfClass:NSString.class] ||
+            ![d[@"stored_path"] isKindOfClass:NSString.class] ||
+            ![d[@"volume_uuid"] isKindOfClass:NSString.class] ||
+            ![d[@"inode"] isKindOfClass:NSNumber.class] ||
+            ![d[@"device"] isKindOfClass:NSNumber.class] ||
+            ![d[@"bookmark_data"] isKindOfClass:NSData.class] ||
+            ![d[@"created_at"] isKindOfClass:NSNumber.class] ||
+            ![d[@"last_verified_at"] isKindOfClass:NSNumber.class]) {
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization entry contains an invalid field type.";
+            return nil;
+        }
+        NSString *wsID = d[@"id"];
+        NSString *disp = d[@"display_name"];
+        NSString *spath = d[@"stored_path"];
+        NSData *bm = d[@"bookmark_data"];
+        uint64_t ino = [d[@"inode"] unsignedLongLongValue];
+        uint64_t dev = [d[@"device"] unsignedLongLongValue];
+        double createdAt = [d[@"created_at"] doubleValue];
+        double verifiedAt = [d[@"last_verified_at"] doubleValue];
+        NSString *volUUID = d[@"volume_uuid"];
+        if (!wsID.length || !disp.length || disp.length > 120 || !spath.length || ![spath hasPrefix:@"/"] || !bm.length ||
+            ino == 0 || dev == 0 || createdAt <= 0 || verifiedAt <= 0 ||
+            [d[@"inode"] doubleValue] < 0 || [d[@"device"] doubleValue] < 0 ||
+            (volUUID.length > 0 && [[NSUUID alloc] initWithUUIDString:volUUID] == nil)) {
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization entry has invalid or empty required values.";
+            return nil;
+        }
+        NSString *stdPath = spath.stringByStandardizingPath;
+        if (CKIsBroadOrSystemDirectory(stdPath)) {
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization store contains a broad or protected system directory.";
+            return nil;
+        }
+        NSString *identKey = [NSString stringWithFormat:@"%llu:%llu", dev, ino];
+        if ([seenIDs containsObject:wsID] || [seenPaths containsObject:stdPath] || [seenIdents containsObject:identKey]) {
+            if (corruptOut) *corruptOut = YES;
+            if (errorOut) *errorOut = @"Authorization store contains duplicate ID, path, or directory identity.";
+            return nil;
+        }
+        for (NSString *existingPath in seenPaths) {
+            if (CKPathsOverlap(existingPath, stdPath)) {
+                if (corruptOut) *corruptOut = YES;
+                if (errorOut) *errorOut = @"Authorization store contains overlapping workspace paths.";
+                return nil;
+            }
+        }
+        [seenIDs addObject:wsID];
+        [seenPaths addObject:stdPath];
+        [seenIdents addObject:identKey];
+        CKAuthorizedWorkspace *rec = [[CKAuthorizedWorkspace alloc] init];
+        rec.wsID = wsID;
+        rec.displayName = disp;
+        rec.storedPath = stdPath;
+        rec.volumeUUID = d[@"volume_uuid"];
+        rec.inode = ino;
+        rec.device = dev;
+        rec.bookmarkData = bm;
+        rec.createdAt = [d[@"created_at"] doubleValue];
+        rec.lastVerifiedAt = [d[@"last_verified_at"] doubleValue];
+        rec.status = @"Unchecked";
+        rec.detail = @"Loaded from store; not yet resolved.";
+        [out addObject:rec];
+    }
+    return out;
+}
+
+static BOOL CKWithBookmarkStoreLock(NSURL *storeURL, NSString **errorOut, BOOL (^block)(void)) {
+    if (!storeURL || !storeURL.isFileURL || !block) {
+        if (errorOut) *errorOut = @"Invalid bookmark store lock arguments.";
+        return NO;
+    }
+    NSString *lockPath = [storeURL.path stringByAppendingString:@".lock"];
+    int lfd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd < 0) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not open authorization lock (errno=%d: %s).", errno, strerror(errno)];
+        return NO;
+    }
+    struct stat lst;
+    if (fstat(lfd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_uid != getuid()) {
+        close(lfd);
+        if (errorOut) *errorOut = @"Authorization lockfile is not a valid user-owned regular file.";
+        return NO;
+    }
+    if (flock(lfd, LOCK_EX) != 0) {
+        int e = errno;
+        close(lfd);
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not lock authorization store (errno=%d: %s).", e, strerror(e)];
+        return NO;
+    }
+    BOOL ok = NO;
+    @try {
+        ok = block();
+    } @finally {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    return ok;
+}
+
+static BOOL CKSaveAuthorizedWorkspaces(NSArray<CKAuthorizedWorkspace *> *list,
+                                       NSURL *storeURL,
+                                       NSString **errorOut) {
+    if (!storeURL || !storeURL.isFileURL || !list) {
+        if (errorOut) *errorOut = @"Invalid authorization store arguments.";
+        return NO;
+    }
+    if (list.count > CKMaxAuthorizedWorkspaces) {
+        if (errorOut) *errorOut = @"Maximum authorized workspace limit (16) reached.";
+        return NO;
+    }
+    // Enforce duplicate & overlap validation on SAVE as well as load.
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenIdents = [NSMutableSet set];
+    NSMutableArray<NSDictionary *> *arr = [NSMutableArray arrayWithCapacity:list.count];
+    for (CKAuthorizedWorkspace *rec in list) {
+        if (!rec.wsID.length || !rec.storedPath.length || !rec.bookmarkData.length) {
+            if (errorOut) *errorOut = @"Cannot persist invalid authorization entry.";
+            return NO;
+        }
+        NSString *stdPath = rec.storedPath.stringByStandardizingPath;
+        if (CKIsBroadOrSystemDirectory(stdPath)) {
+            if (errorOut) *errorOut = @"Refused to persist broad or protected system directory.";
+            return NO;
+        }
+        NSString *identKey = [NSString stringWithFormat:@"%llu:%llu", rec.device, rec.inode];
+        if ([seenIDs containsObject:rec.wsID] || [seenPaths containsObject:stdPath] || [seenIdents containsObject:identKey]) {
+            if (errorOut) *errorOut = @"Refused to persist duplicate ID, path, or directory identity.";
+            return NO;
+        }
+        for (NSString *existingPath in seenPaths) {
+            if (CKPathsOverlap(existingPath, stdPath)) {
+                if (errorOut) *errorOut = @"Refused to persist overlapping workspace paths.";
+                return NO;
+            }
+        }
+        [seenIDs addObject:rec.wsID];
+        [seenPaths addObject:stdPath];
+        [seenIdents addObject:identKey];
+        [arr addObject:@{
+            @"id": rec.wsID,
+            @"display_name": rec.displayName ?: stdPath.lastPathComponent ?: @"Workspace",
+            @"stored_path": stdPath,
+            @"volume_uuid": rec.volumeUUID ?: @"",
+            @"inode": @(rec.inode),
+            @"device": @(rec.device),
+            @"bookmark_data": rec.bookmarkData,
+            @"created_at": @(rec.createdAt),
+            @"last_verified_at": @(rec.lastVerifiedAt),
+        }];
+    }
+    NSError *serErr = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:arr
+                                                              format:NSPropertyListXMLFormat_v1_0
+                                                             options:0
+                                                               error:&serErr];
+    if (!data || data.length > CKMaxBookmarkStoreBytes) {
+        if (errorOut) *errorOut = serErr.localizedDescription ?: @"Authorization store exceeds 64 KiB limit.";
+        return NO;
+    }
+    // Private atomic write: O_CREAT | O_EXCL | O_NOFOLLOW temp file with mode 0600, fsync, rename, fsync dir.
+    NSString *parentDir = storeURL.path.stringByDeletingLastPathComponent;
+    NSString *tmpPath = [parentDir stringByAppendingPathComponent:[NSString stringWithFormat:@".auth-tmp-%@.plist", [NSUUID UUID].UUIDString]];
+    int tfd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (tfd < 0) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not create temporary authorization store (errno=%d: %s).", errno, strerror(errno)];
+        return NO;
+    }
+    const uint8_t *ptr = (const uint8_t *)data.bytes;
+    NSUInteger rem = data.length;
+    while (rem > 0) {
+        ssize_t w = write(tfd, ptr, rem);
+        if (w <= 0) {
+            int e = errno;
+            close(tfd);
+            unlink(tmpPath.fileSystemRepresentation);
+            if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not write authorization store (errno=%d: %s).", e, strerror(e)];
+            return NO;
+        }
+        ptr += w;
+        rem -= (NSUInteger)w;
+    }
+    if (fchmod(tfd, 0600) != 0 || fsync(tfd) != 0) {
+        int e = errno;
+        close(tfd);
+        unlink(tmpPath.fileSystemRepresentation);
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not sync authorization store (errno=%d: %s).", e, strerror(e)];
+        return NO;
+    }
+    close(tfd);
+    if (rename(tmpPath.fileSystemRepresentation, storeURL.path.fileSystemRepresentation) != 0) {
+        int e = errno;
+        unlink(tmpPath.fileSystemRepresentation);
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Could not atomically replace authorization store (errno=%d: %s).", e, strerror(e)];
+        return NO;
+    }
+    int dfd = open(parentDir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) {
+        if (errorOut) *errorOut = @"Could not open authorization store directory for fsync.";
+        return NO;
+    }
+    int dsyncRC = fsync(dfd);
+    close(dfd);
+    if (dsyncRC != 0) {
+        if (errorOut) *errorOut = @"Could not fsync authorization store directory.";
+        return NO;
+    }
+    return YES;
+}
+
+@interface CKAuthFoldersTableData : NSObject <NSTableViewDataSource, NSTableViewDelegate>
+@property(nonatomic, weak) NSArray<CKAuthorizedWorkspace *> *items;
+@end
+
+@implementation CKAuthFoldersTableData
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tv {
+    (void)tv;
+    return (NSInteger)self.items.count;
+}
+- (NSView *)tableView:(NSTableView *)tv viewForTableColumn:(NSTableColumn *)col row:(NSInteger)idx {
+    (void)tv;
+    if (idx < 0 || idx >= (NSInteger)self.items.count) return nil;
+    CKAuthorizedWorkspace *rec = self.items[(NSUInteger)idx];
+    NSString *idn = col.identifier;
+    NSString *val = @"";
+    if ([idn isEqual:@"folder"]) val = rec.displayName ?: @"";
+    else if ([idn isEqual:@"path"]) val = rec.storedPath ?: @"";
+    else if ([idn isEqual:@"status"]) val = rec.status ?: @"";
+    else if ([idn isEqual:@"detail"]) val = rec.detail ?: @"";
+    NSTextField *lbl = [NSTextField labelWithString:val];
+    lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    lbl.toolTip = val;
+    if ([idn isEqual:@"status"]) {
+        if ([rec.status isEqual:@"Authorized"]) lbl.textColor = NSColor.systemGreenColor;
+        else if ([rec.status isEqual:@"Stale"] || [rec.status isEqual:@"Missing marker"]) lbl.textColor = NSColor.systemOrangeColor;
+        else lbl.textColor = NSColor.systemRedColor;
+    }
+    return lbl;
+}
+@end
+
+@interface CKFileOrganizerApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSButton *optInCheckbox;
 @property(nonatomic, strong) NSButton *chooseWorkspaceBtn;
 @property(nonatomic, strong) NSButton *rescanBtn;
+@property(nonatomic, strong) NSButton *authFoldersBtn;
 @property(nonatomic, strong) NSButton *applyBtn;
 @property(nonatomic, strong) NSButton *historyBtn;
 @property(nonatomic, strong) NSButton *undoOpBtn;
@@ -333,6 +866,10 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
 @property(nonatomic, strong) NSButton *saveOverrideBtn;
 @property(nonatomic, strong) NSTableView *tableView;
 @property(nonatomic, strong) NSMutableArray<CKOrgRow *> *rows;
+@property(nonatomic, strong) NSMutableArray<CKAuthorizedWorkspace *> *authorizedWorkspaces;
+@property(nonatomic, strong) NSURL *authStoreURL;
+@property(nonatomic) BOOL authStoreCorrupt;
+@property(nonatomic, copy, nullable) NSString *activeWorkspaceAuthID; // Non-nil when active workspaceURL scope is owned by a persistent record.
 @property(nonatomic, strong, nullable) NSURL *workspaceURL;
 @property(nonatomic) BOOL workspaceScopedAccess;
 @property(nonatomic) BOOL selectionIsFiles;
@@ -340,6 +877,7 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
 @property(nonatomic, strong) NSMutableArray<NSURL *> *selectedFileScopedURLs;
 @property(nonatomic, strong) NSURL *journalURL;
 @property(nonatomic) BOOL batchExecutedNeedsReload;
+@property(nonatomic) BOOL hasUnsavedProposalEdits;
 @end
 
 @implementation CKFileOrganizerApp
@@ -348,10 +886,291 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
     self = [super init];
     if (self) {
         _rows = [NSMutableArray array];
+        _authorizedWorkspaces = [NSMutableArray array];
         _selectedFileScopedURLs = [NSMutableArray array];
-        _journalURL = [CKOrgAppSupportDir() URLByAppendingPathComponent:@"organizer-journal.plist"];
+        NSURL *appDir = CKOrgAppSupportDir();
+        _journalURL = [appDir URLByAppendingPathComponent:@"organizer-journal.plist"];
+        _authStoreURL = [appDir URLByAppendingPathComponent:@"authorized-workspaces.plist"];
     }
     return self;
+}
+
+- (void)releaseAllPersistentWorkspaceScopes {
+    for (CKAuthorizedWorkspace *rec in self.authorizedWorkspaces) {
+        CKStopWorkspaceScopeIfActive(rec);
+    }
+    if (self.activeWorkspaceAuthID.length > 0) {
+        self.activeWorkspaceAuthID = nil;
+        self.workspaceURL = nil;
+    }
+}
+
+// Loads and verifies bookmark metadata ONLY. Never enumerates or reads documents.
+// Preserves activeWorkspaceAuthID only if that exact authorization still exists on disk and verifies.
+- (void)loadAuthorizedWorkspacesWithoutScanning:(NSString **)warningOut {
+    NSString *prevActiveID = [self.activeWorkspaceAuthID copy];
+    [self releaseAllPersistentWorkspaceScopes];
+    [self.authorizedWorkspaces removeAllObjects];
+    BOOL corrupt = NO;
+    NSString *err = nil;
+    NSArray<CKAuthorizedWorkspace *> *loaded = CKLoadAuthorizedWorkspaces(self.authStoreURL, &corrupt, &err);
+    if (!loaded || corrupt) {
+        self.authStoreCorrupt = YES;
+        if (prevActiveID.length > 0) {
+            self.workspaceURL = nil;
+            self.activeWorkspaceAuthID = nil;
+        }
+        if (warningOut) *warningOut = [NSString stringWithFormat:@"Authorization store error (fail-closed; not overwritten): %@", err ?: @"corrupted"];
+        return;
+    }
+    self.authStoreCorrupt = NO;
+    for (CKAuthorizedWorkspace *rec in loaded) {
+        CKResolveAndVerifyAuthorizedWorkspace(rec, YES);
+        [self.authorizedWorkspaces addObject:rec];
+        if (prevActiveID.length > 0 && [rec.wsID isEqual:prevActiveID] &&
+            [rec.status isEqual:@"Authorized"] && rec.resolvedURL) {
+            self.workspaceURL = rec.resolvedURL;
+            self.activeWorkspaceAuthID = rec.wsID;
+        }
+    }
+}
+
+// Reloads current disk state before mutation so stale concurrent instances cannot resurrect revoked entries
+// or silently overwrite a corrupt authorization store.
+- (NSMutableArray<CKAuthorizedWorkspace *> * _Nullable)loadCurrentDiskWorkspacesForMutation:(NSString **)errorOut {
+    BOOL corrupt = NO;
+    NSString *err = nil;
+    NSArray<CKAuthorizedWorkspace *> *disk = CKLoadAuthorizedWorkspaces(self.authStoreURL, &corrupt, &err);
+    if (!disk || corrupt) {
+        self.authStoreCorrupt = YES;
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"Authorization store corrupt/unreadable (refusing overwrite): %@", err ?: @"invalid"];
+        return nil;
+    }
+    self.authStoreCorrupt = NO;
+    return [disk mutableCopy];
+}
+
+// Revalidates against the CURRENT DISK authorization record (not only cached in-memory state).
+- (BOOL)revalidateActiveWorkspace:(NSString **)reasonOut {
+    if (!self.workspaceURL) {
+        if (reasonOut) *reasonOut = @"No workspace authorized.";
+        return NO;
+    }
+    if (self.activeWorkspaceAuthID.length > 0) {
+        NSString *activeID = [self.activeWorkspaceAuthID copy];
+        BOOL corrupt = NO;
+        NSString *loadErr = nil;
+        NSArray<CKAuthorizedWorkspace *> *disk = CKLoadAuthorizedWorkspaces(self.authStoreURL, &corrupt, &loadErr);
+        if (!disk || corrupt) {
+            self.authStoreCorrupt = YES;
+            self.activeWorkspaceAuthID = nil;
+            self.workspaceURL = nil;
+            if (reasonOut) *reasonOut = [NSString stringWithFormat:@"Authorization store unreadable/corrupt: %@", loadErr ?: @"invalid"];
+            return NO;
+        }
+        CKAuthorizedWorkspace *diskRec = nil;
+        for (CKAuthorizedWorkspace *rec in disk) {
+            if ([rec.wsID isEqual:activeID]) { diskRec = rec; break; }
+        }
+        if (!diskRec) {
+            [self releaseAllPersistentWorkspaceScopes];
+            self.activeWorkspaceAuthID = nil;
+            self.workspaceURL = nil;
+            if (reasonOut) *reasonOut = @"Active persistent workspace authorization was revoked on disk.";
+            return NO;
+        }
+        CKAuthorizedWorkspace *memRec = nil;
+        for (CKAuthorizedWorkspace *rec in self.authorizedWorkspaces) {
+            if ([rec.wsID isEqual:activeID]) { memRec = rec; break; }
+        }
+        CKAuthorizedWorkspace *target = memRec ?: diskRec;
+        target.bookmarkData = diskRec.bookmarkData;
+        target.storedPath = diskRec.storedPath;
+        target.inode = diskRec.inode;
+        target.device = diskRec.device;
+        target.volumeUUID = diskRec.volumeUUID;
+        if (!CKResolveAndVerifyAuthorizedWorkspace(target, YES) || !target.resolvedURL) {
+            if (reasonOut) *reasonOut = [NSString stringWithFormat:@"Active workspace authorization invalid (%@): %@", target.status, target.detail];
+            self.workspaceURL = nil;
+            self.activeWorkspaceAuthID = nil;
+            return NO;
+        }
+        self.workspaceURL = target.resolvedURL;
+    }
+    NSString *wsReason = nil;
+    if (!CKIsVerifiedDisposableWorkspace(self.workspaceURL, &wsReason)) {
+        if (reasonOut) *reasonOut = wsReason ?: @"Workspace is no longer a verified disposable directory.";
+        return NO;
+    }
+    return YES;
+}
+
+- (NSDictionary * _Nullable)captureWorkspaceSnapshot:(NSURL *)wsURL {
+    if (!wsURL || !wsURL.isFileURL) return nil;
+    NSString *canon = CKCanonicalDirPath(wsURL.path);
+    struct stat st;
+    if (lstat(canon.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return nil;
+    return @{
+        @"path": canon,
+        @"inode": @((uint64_t)st.st_ino),
+        @"device": @((uint64_t)st.st_dev),
+        @"volume_uuid": CKReadVolumeUUID(wsURL) ?: @"",
+        @"auth_id": self.activeWorkspaceAuthID ?: @"",
+    };
+}
+
+- (BOOL)revalidateApprovedSnapshot:(NSDictionary *)snap reason:(NSString **)reasonOut {
+    if (!snap) {
+        if (reasonOut) *reasonOut = @"Missing workspace snapshot.";
+        return NO;
+    }
+    if (![self revalidateActiveWorkspace:reasonOut]) return NO;
+    NSDictionary *now = [self captureWorkspaceSnapshot:self.workspaceURL];
+    if (!now ||
+        ![now[@"path"] isEqual:snap[@"path"]] ||
+        ![now[@"inode"] isEqual:snap[@"inode"]] ||
+        ![now[@"device"] isEqual:snap[@"device"]] ||
+        ![now[@"volume_uuid"] isEqual:snap[@"volume_uuid"]] ||
+        ![now[@"auth_id"] isEqual:snap[@"auth_id"]]) {
+        if (reasonOut) *reasonOut = @"Workspace identity or authorization changed after confirmation; operation refused.";
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)persistAuthorizedWorkspaceURL:(NSURL *)url error:(NSString **)errorOut {
+    __block NSString *localErr = nil;
+    BOOL ok = CKWithBookmarkStoreLock(self.authStoreURL, &localErr, ^BOOL{
+        NSMutableArray<CKAuthorizedWorkspace *> *disk = [self loadCurrentDiskWorkspacesForMutation:&localErr];
+        if (!disk) return NO;
+        NSString *canon = CKCanonicalDirPath(url.path);
+        for (CKAuthorizedWorkspace *existing in disk) {
+            if (CKPathsOverlap(existing.storedPath, canon)) {
+                localErr = [NSString stringWithFormat:@"Directory duplicates or overlaps existing authorization '%@'.", existing.displayName];
+                return NO;
+            }
+        }
+        NSString *cErr = nil;
+        CKAuthorizedWorkspace *rec = CKCreateAuthorizedWorkspaceRecord(url, &cErr);
+        if (!rec) {
+            localErr = cErr ?: @"Could not create persistent authorization.";
+            return NO;
+        }
+        for (CKAuthorizedWorkspace *existing in disk) {
+            if (existing.inode == rec.inode && existing.device == rec.device) {
+                localErr = [NSString stringWithFormat:@"Directory identity matches existing authorization '%@'.", existing.displayName];
+                return NO;
+            }
+        }
+        [disk addObject:rec];
+        NSString *sErr = nil;
+        if (!CKSaveAuthorizedWorkspaces(disk, self.authStoreURL, &sErr)) {
+            [self loadAuthorizedWorkspacesWithoutScanning:nil];
+            localErr = sErr ?: @"Could not persist authorization store.";
+            return NO;
+        }
+        [self.authorizedWorkspaces addObject:rec];
+        return YES;
+    });
+    if (!ok && errorOut) *errorOut = localErr;
+    return ok;
+}
+
+- (BOOL)revokeAuthorizedWorkspaceID:(NSString *)wsID error:(NSString **)errorOut {
+    __block NSString *localErr = nil;
+    BOOL ok = CKWithBookmarkStoreLock(self.authStoreURL, &localErr, ^BOOL{
+        NSMutableArray<CKAuthorizedWorkspace *> *disk = [self loadCurrentDiskWorkspacesForMutation:&localErr];
+        if (!disk) return NO;
+        NSUInteger diskIdx = NSNotFound;
+        for (NSUInteger i = 0; i < disk.count; i++) {
+            if ([disk[i].wsID isEqual:wsID]) { diskIdx = i; break; }
+        }
+        NSUInteger memIdx = NSNotFound;
+        for (NSUInteger i = 0; i < self.authorizedWorkspaces.count; i++) {
+            if ([self.authorizedWorkspaces[i].wsID isEqual:wsID]) { memIdx = i; break; }
+        }
+        if (diskIdx == NSNotFound && memIdx == NSNotFound) {
+            localErr = @"Authorization entry not found.";
+            return NO;
+        }
+        NSString *revPath = (memIdx != NSNotFound ? self.authorizedWorkspaces[memIdx].storedPath : disk[diskIdx].storedPath).stringByStandardizingPath;
+        if (diskIdx != NSNotFound) {
+            [disk removeObjectAtIndex:diskIdx];
+        }
+        // Persist FIRST: never report successful persistent revocation if saving fails.
+        NSString *sErr = nil;
+        if (!CKSaveAuthorizedWorkspaces(disk, self.authStoreURL, &sErr)) {
+            [self loadAuthorizedWorkspacesWithoutScanning:nil];
+            localErr = sErr ?: @"Failed to persist revocation.";
+            return NO;
+        }
+        if (memIdx != NSNotFound) {
+            CKStopWorkspaceScopeIfActive(self.authorizedWorkspaces[memIdx]);
+            [self.authorizedWorkspaces removeObjectAtIndex:memIdx];
+        }
+        if ([self.activeWorkspaceAuthID isEqual:wsID] ||
+            (self.workspaceURL && [self.workspaceURL.path.stringByStandardizingPath isEqual:revPath])) {
+            if (self.workspaceScopedAccess && self.workspaceURL) {
+                [self.workspaceURL stopAccessingSecurityScopedResource];
+                self.workspaceScopedAccess = NO;
+            }
+            self.workspaceURL = nil;
+            self.activeWorkspaceAuthID = nil;
+        }
+        [self clearAllApprovals];
+        [self.tableView reloadData];
+        [self updateWorkspaceSummary];
+        [self updateControlStates];
+        [self updateDetailForSelectedRow];
+        return YES;
+    });
+    if (!ok && errorOut) *errorOut = localErr;
+    return ok;
+}
+
+- (BOOL)revokeAllAuthorizedWorkspaces:(NSString **)errorOut {
+    __block NSString *localErr = nil;
+    BOOL ok = CKWithBookmarkStoreLock(self.authStoreURL, &localErr, ^BOOL{
+        if (![self loadCurrentDiskWorkspacesForMutation:&localErr]) return NO;
+        NSString *sErr = nil;
+        if (!CKSaveAuthorizedWorkspaces(@[], self.authStoreURL, &sErr)) {
+            [self loadAuthorizedWorkspacesWithoutScanning:nil];
+            localErr = sErr ?: @"Failed to persist revocation.";
+            return NO;
+        }
+        [self releaseAllPersistentWorkspaceScopes];
+        [self.authorizedWorkspaces removeAllObjects];
+        if (self.workspaceScopedAccess && self.workspaceURL) {
+            [self.workspaceURL stopAccessingSecurityScopedResource];
+            self.workspaceScopedAccess = NO;
+        }
+        self.workspaceURL = nil;
+        self.activeWorkspaceAuthID = nil;
+        [self clearAllApprovals];
+        [self.tableView reloadData];
+        [self updateWorkspaceSummary];
+        [self updateControlStates];
+        [self updateDetailForSelectedRow];
+        return YES;
+    });
+    if (!ok && errorOut) *errorOut = localErr;
+    return ok;
+}
+
+- (CKAuthorizedWorkspace * _Nullable)matchingAuthorizedWorkspaceForPaths:(NSArray<NSString *> *)paths {
+    if (!paths.count) return nil;
+    for (CKAuthorizedWorkspace *rec in self.authorizedWorkspaces) {
+        if (![rec.status isEqual:@"Authorized"] || !rec.resolvedURL) continue;
+        BOOL coversAll = YES;
+        for (NSString *p in paths) {
+            if (!CKURLIsInsideWorkspace([NSURL fileURLWithPath:p], rec.resolvedURL, nil)) {
+                coversAll = NO;
+                break;
+            }
+        }
+        if (coversAll) return rec;
+    }
+    return nil;
 }
 
 - (NSUInteger)approvedOperationCount {
@@ -382,6 +1201,7 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
         self.workspaceScopedAccess = NO;
     }
     self.workspaceURL = nil;
+    [self releaseAllPersistentWorkspaceScopes];
     [self updateWorkspaceSummary];
     [self updateDetailForSelectedRow];
 }
@@ -413,11 +1233,12 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
     self.chooseWorkspaceBtn.enabled = on;
     self.rescanBtn.title = @"Rescan Selection";
     self.rescanBtn.enabled = hasSelection;
-    // Allow Apply when there are eligible approvals; workspace auth may be requested deferentially.
+    if (self.authFoldersBtn) self.authFoldersBtn.enabled = on;
+    // Allow Apply when there are eligible approvals and NO unsaved proposal edits.
     self.applyBtn.title = approved > 0
         ? [NSString stringWithFormat:@"Apply %lu Approved…", (unsigned long)approved]
         : @"Apply (0 Approved)";
-    self.applyBtn.enabled = (on && approved > 0 && !self.batchExecutedNeedsReload);
+    self.applyBtn.enabled = (on && approved > 0 && !self.batchExecutedNeedsReload && !self.hasUnsavedProposalEdits);
     self.undoOpBtn.enabled = hasWS;
     self.undoBatchBtn.enabled = hasWS;
     NSInteger idx = self.tableView ? self.tableView.selectedRow : -1;
@@ -576,8 +1397,10 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
     // 2. Action toolbar row (unified Choose Files or Folder action; Rescan Selection preserves scope).
     self.chooseWorkspaceBtn = [self makeAutoButton:@"Choose Files or Folder…" action:@selector(chooseWorkspace:)];
     self.rescanBtn = [self makeAutoButton:@"Rescan Selection" action:@selector(rescanWorkspace:)];
+    self.authFoldersBtn = [self makeAutoButton:@"Authorized Folders…" action:@selector(manageAuthorizedFolders:)];
     [c addSubview:self.chooseWorkspaceBtn];
     [c addSubview:self.rescanBtn];
+    [c addSubview:self.authFoldersBtn];
 
     // 3. Status bar.
     self.statusLabel = [NSTextField wrappingLabelWithString:@"Pilot disabled by default. No LLM, no network, no automatic deletions, no overwrites."];
@@ -641,6 +1464,9 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
     self.editNameField = [[NSTextField alloc] initWithFrame:NSZeroRect];
     self.editNameField.translatesAutoresizingMaskIntoConstraints = NO;
     self.editNameField.placeholderString = @"Suggested filename (extension preserved)";
+    self.editNameField.delegate = self;
+    self.editNameField.target = self;
+    self.editNameField.action = @selector(saveManualOverride:);
     self.editNameField.enabled = NO;
 
     NSTextField *editDestLbl = [NSTextField labelWithString:@"Destination:"];
@@ -649,6 +1475,8 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
     self.editDestPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     self.editDestPopup.translatesAutoresizingMaskIntoConstraints = NO;
     [self.editDestPopup addItemsWithTitles:CKApprovedDestinationFolders()];
+    self.editDestPopup.target = self;
+    self.editDestPopup.action = @selector(editDestChanged:);
     self.editDestPopup.enabled = NO;
 
     self.saveOverrideBtn = [self makeAutoButton:@"Update Selection" action:@selector(saveManualOverride:)];
@@ -657,9 +1485,8 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
         [c addSubview:v];
     }
 
-    // 6. Bottom action bar.
+    // 6. Bottom action bar (no default Enter keyEquivalent so Return in editNameField never triggers Apply).
     self.applyBtn = [self makeAutoButton:@"Apply (0 Approved)" action:@selector(applyApproved:)];
-    self.applyBtn.keyEquivalent = @"\r";
     self.historyBtn = [self makeAutoButton:@"History…" action:@selector(showHistory:)];
     self.undoOpBtn = [self makeAutoButton:@"Undo Last Op…" action:@selector(undoLastOp:)];
     self.undoBatchBtn = [self makeAutoButton:@"Undo Last Batch…" action:@selector(undoLastBatch:)];
@@ -679,6 +1506,8 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
         [self.chooseWorkspaceBtn.leadingAnchor constraintEqualToAnchor:c.leadingAnchor constant:16],
         [self.rescanBtn.centerYAnchor constraintEqualToAnchor:self.chooseWorkspaceBtn.centerYAnchor],
         [self.rescanBtn.leadingAnchor constraintEqualToAnchor:self.chooseWorkspaceBtn.trailingAnchor constant:8],
+        [self.authFoldersBtn.centerYAnchor constraintEqualToAnchor:self.chooseWorkspaceBtn.centerYAnchor],
+        [self.authFoldersBtn.leadingAnchor constraintEqualToAnchor:self.rescanBtn.trailingAnchor constant:8],
 
         [self.statusLabel.topAnchor constraintEqualToAnchor:self.chooseWorkspaceBtn.bottomAnchor constant:8],
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:c.leadingAnchor constant:16],
@@ -746,7 +1575,197 @@ static BOOL CKValidateGeneratedProposal(CKOrgRow *row, NSURL * _Nullable workspa
         [self clearRowsAndReleaseWorkspace];
         self.statusLabel.stringValue = @"Pilot disabled; approvals cleared and workspace access released.";
     } else {
-        self.statusLabel.stringValue = @"Opt-in enabled. Click Choose Files or Folder… to select disposable local TXT/CSV/JSON files or a workspace folder.";
+        NSString *warn = nil;
+        [self loadAuthorizedWorkspacesWithoutScanning:&warn];
+        if (warn.length) {
+            self.statusLabel.stringValue = warn;
+        } else {
+            NSUInteger okCnt = 0;
+            for (CKAuthorizedWorkspace *rec in self.authorizedWorkspaces) {
+                if ([rec.status isEqual:@"Authorized"]) okCnt++;
+            }
+            self.statusLabel.stringValue = [NSString stringWithFormat:@"Opt-in enabled (%lu persisted authorized folder%s loaded without scanning documents). Click Choose Files or Folder…",
+                                            (unsigned long)okCnt, okCnt == 1 ? "" : "s"];
+        }
+    }
+    [self updateControlStates];
+}
+
+- (BOOL)reauthorizeWorkspaceID:(NSString *)wsID
+                        newURL:(NSURL *)url
+                         error:(NSString **)errorOut {
+    __block NSString *localErr = nil;
+    BOOL ok = CKWithBookmarkStoreLock(self.authStoreURL, &localErr, ^BOOL{
+        NSMutableArray<CKAuthorizedWorkspace *> *disk = [self loadCurrentDiskWorkspacesForMutation:&localErr];
+        if (!disk) return NO;
+        NSUInteger diskIdx = NSNotFound;
+        for (NSUInteger i = 0; i < disk.count; i++) {
+            if ([disk[i].wsID isEqual:wsID]) { diskIdx = i; break; }
+        }
+        if (diskIdx == NSNotFound) {
+            localErr = @"Authorization entry not found on disk.";
+            return NO;
+        }
+        NSString *canon = CKCanonicalDirPath(url.path);
+        for (NSUInteger i = 0; i < disk.count; i++) {
+            if (i == diskIdx) continue;
+            if (CKPathsOverlap(disk[i].storedPath, canon)) {
+                localErr = [NSString stringWithFormat:@"Directory overlaps another authorization '%@'.", disk[i].displayName];
+                return NO;
+            }
+        }
+        NSString *cErr = nil;
+        CKAuthorizedWorkspace *updated = CKCreateAuthorizedWorkspaceRecord(url, &cErr);
+        if (!updated) {
+            localErr = cErr ?: @"Could not re-authorize directory.";
+            return NO;
+        }
+        updated.wsID = wsID;
+        disk[diskIdx] = updated;
+        NSString *sErr = nil;
+        if (!CKSaveAuthorizedWorkspaces(disk, self.authStoreURL, &sErr)) {
+            [self loadAuthorizedWorkspacesWithoutScanning:nil];
+            localErr = sErr ?: @"Could not persist re-authorization.";
+            return NO;
+        }
+        for (NSUInteger i = 0; i < self.authorizedWorkspaces.count; i++) {
+            if ([self.authorizedWorkspaces[i].wsID isEqual:wsID]) {
+                CKStopWorkspaceScopeIfActive(self.authorizedWorkspaces[i]);
+                self.authorizedWorkspaces[i] = updated;
+                break;
+            }
+        }
+        if ([self.activeWorkspaceAuthID isEqual:wsID]) {
+            self.workspaceURL = nil;
+            self.activeWorkspaceAuthID = nil;
+            [self clearAllApprovals];
+            [self.tableView reloadData];
+            [self updateWorkspaceSummary];
+            [self updateControlStates];
+        }
+        return YES;
+    });
+    if (!ok && errorOut) *errorOut = localErr;
+    return ok;
+}
+
+- (void)manageAuthorizedFolders:(id)sender {
+    (void)sender;
+    if (![self pilotEnabled]) return;
+    NSString *warn = nil;
+    [self loadAuthorizedWorkspacesWithoutScanning:&warn];
+
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = @"Authorized Disposable Folders";
+    a.informativeText = warn.length ? warn : @"Select a folder row to Re-authorize or Revoke. Persistent bookmarks are verified on use without scanning documents.";
+
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 760, 220)];
+    sv.hasVerticalScroller = YES; sv.hasHorizontalScroller = YES; sv.borderType = NSBezelBorder;
+
+    CKAuthFoldersTableData *td = [[CKAuthFoldersTableData alloc] init];
+    td.items = self.authorizedWorkspaces;
+    NSTableView *tv = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 740, 210)];
+    tv.dataSource = td;
+    tv.delegate = td;
+    tv.usesAlternatingRowBackgroundColors = YES;
+    tv.allowsMultipleSelection = NO;
+    tv.allowsEmptySelection = YES;
+    for (NSArray *spec in @[
+        @[@"folder", @"Folder", @140, @90, @240],
+        @[@"path", @"Path", @280, @160, @520],
+        @[@"status", @"Status", @120, @90, @180],
+        @[@"detail", @"Detail", @210, @120, @400],
+    ]) {
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:spec[0]];
+        col.title = spec[1];
+        col.width = [spec[2] doubleValue];
+        col.minWidth = [spec[3] doubleValue];
+        col.maxWidth = [spec[4] doubleValue];
+        [tv addTableColumn:col];
+    }
+    [tv reloadData];
+    if (self.authorizedWorkspaces.count > 0) {
+        [tv selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    }
+    sv.documentView = tv;
+    a.accessoryView = sv;
+    [a addButtonWithTitle:@"Close"];
+    [a addButtonWithTitle:@"Add Folder…"];
+    [a addButtonWithTitle:@"Re-authorize…"];
+    [a addButtonWithTitle:@"Revoke Selected"];
+    [a addButtonWithTitle:@"Revoke All…"];
+
+    NSModalResponse resp = [a runModal];
+    NSInteger selIdx = tv.selectedRow;
+    (void)td; // retain data source for duration of runModal
+    if (resp == NSAlertSecondButtonReturn) {
+        NSOpenPanel *wp = [NSOpenPanel openPanel];
+        wp.title = @"Persistently Authorize Disposable Workspace";
+        wp.prompt = @"Authorize & Remember";
+        wp.canChooseDirectories = YES; wp.canChooseFiles = NO; wp.allowsMultipleSelection = NO;
+        if ([wp runModal] == NSModalResponseOK && wp.URL) {
+            BOOL scoped = [wp.URL startAccessingSecurityScopedResource];
+            NSString *err = nil;
+            BOOL ok = [self persistAuthorizedWorkspaceURL:wp.URL error:&err];
+            if (scoped) [wp.URL stopAccessingSecurityScopedResource];
+            if (ok) {
+                [self loadAuthorizedWorkspacesWithoutScanning:nil];
+                self.statusLabel.stringValue = [NSString stringWithFormat:@"Persistently authorized disposable folder '%@'.", wp.URL.lastPathComponent];
+            } else {
+                self.statusLabel.stringValue = [NSString stringWithFormat:@"Refused: %@", err ?: @"could not save authorization"];
+            }
+        }
+    } else if (resp == NSAlertThirdButtonReturn) {
+        if (selIdx < 0 || selIdx >= (NSInteger)self.authorizedWorkspaces.count) {
+            self.statusLabel.stringValue = @"No folder selected to re-authorize.";
+        } else {
+            CKAuthorizedWorkspace *target = self.authorizedWorkspaces[(NSUInteger)selIdx];
+            NSOpenPanel *wp = [NSOpenPanel openPanel];
+            wp.title = [NSString stringWithFormat:@"Re-authorize '%@'", target.displayName];
+            wp.prompt = @"Re-authorize";
+            wp.canChooseDirectories = YES; wp.canChooseFiles = NO; wp.allowsMultipleSelection = NO;
+            if (target.storedPath.length) {
+                wp.directoryURL = [NSURL fileURLWithPath:target.storedPath.stringByDeletingLastPathComponent isDirectory:YES];
+            }
+            if ([wp runModal] == NSModalResponseOK && wp.URL) {
+                BOOL scoped = [wp.URL startAccessingSecurityScopedResource];
+                NSString *err = nil;
+                BOOL ok = [self reauthorizeWorkspaceID:target.wsID newURL:wp.URL error:&err];
+                if (scoped) [wp.URL stopAccessingSecurityScopedResource];
+                if (ok) {
+                    [self loadAuthorizedWorkspacesWithoutScanning:nil];
+                    self.statusLabel.stringValue = [NSString stringWithFormat:@"Re-authorized disposable folder '%@'.", wp.URL.lastPathComponent];
+                } else {
+                    self.statusLabel.stringValue = [NSString stringWithFormat:@"Re-authorization refused: %@", err ?: @"failed"];
+                }
+            }
+        }
+    } else if (resp == NSAlertThirdButtonReturn + 1) {
+        if (selIdx < 0 || selIdx >= (NSInteger)self.authorizedWorkspaces.count) {
+            self.statusLabel.stringValue = @"No folder selected to revoke.";
+        } else {
+            CKAuthorizedWorkspace *target = self.authorizedWorkspaces[(NSUInteger)selIdx];
+            NSString *err = nil;
+            if ([self revokeAuthorizedWorkspaceID:target.wsID error:&err]) {
+                self.statusLabel.stringValue = [NSString stringWithFormat:@"Revoked persistent authorization for '%@'.", target.displayName];
+            } else {
+                self.statusLabel.stringValue = [NSString stringWithFormat:@"Revocation failed (store not updated): %@", err ?: @"unknown error"];
+            }
+        }
+    } else if (resp == NSAlertThirdButtonReturn + 2) {
+        NSAlert *confirm = [[NSAlert alloc] init];
+        confirm.messageText = @"Revoke all persistent folder authorizations?";
+        confirm.informativeText = @"Active access will be released and pending approvals cleared. History journal is preserved.";
+        [confirm addButtonWithTitle:@"Revoke All"];
+        [confirm addButtonWithTitle:@"Cancel"];
+        if ([confirm runModal] == NSAlertFirstButtonReturn) {
+            NSString *err = nil;
+            if ([self revokeAllAuthorizedWorkspaces:&err]) {
+                self.statusLabel.stringValue = @"All persistent folder authorizations revoked.";
+            } else {
+                self.statusLabel.stringValue = [NSString stringWithFormat:@"Revocation failed (store not updated): %@", err ?: @"unknown error"];
+            }
+        }
     }
     [self updateControlStates];
 }
@@ -914,6 +1933,36 @@ static BOOL CKReadExactSelectedFileSingleFD(NSURL *fileURL,
     return YES;
 }
 
+- (void)refreshUnsavedEditState {
+    NSInteger idx = self.tableView ? self.tableView.selectedRow : -1;
+    if (idx < 0 || idx >= (NSInteger)self.rows.count || !self.editNameField || !self.editDestPopup) {
+        self.hasUnsavedProposalEdits = NO;
+        [self updateControlStates];
+        return;
+    }
+    CKOrgRow *r = self.rows[(NSUInteger)idx];
+    NSString *typedName = [self.editNameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *typedDest = self.editDestPopup.titleOfSelectedItem ?: @"";
+    BOOL dirty = (![typedName isEqual:(r.proposedFilename ?: @"")] ||
+                  ![typedDest isEqual:(r.destinationFolder ?: @"")]);
+    self.hasUnsavedProposalEdits = dirty;
+    if (dirty && self.statusLabel) {
+        self.statusLabel.stringValue = @"Unsaved proposal changes. Click Update Selection (or press Enter in Filename) before applying.";
+    }
+    [self updateControlStates];
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object == self.editNameField) {
+        [self refreshUnsavedEditState];
+    }
+}
+
+- (void)editDestChanged:(id)sender {
+    (void)sender;
+    [self refreshUnsavedEditState];
+}
+
 - (void)saveManualOverride:(id)sender {
     (void)sender;
     if (![self pilotEnabled] || self.batchExecutedNeedsReload) return;
@@ -928,7 +1977,12 @@ static BOOL CKReadExactSelectedFileSingleFD(NSURL *fileURL,
         self.statusLabel.stringValue = [NSString stringWithFormat:@"Override rejected: %@", err ?: @"invalid input"];
         return;
     }
+    self.hasUnsavedProposalEdits = NO;
     [self.tableView reloadData];
+    // Retain selected row and detail panel after updating the proposal.
+    if (idx >= 0 && idx < (NSInteger)self.rows.count) {
+        [self.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)idx] byExtendingSelection:NO];
+    }
     [self updateControlStates];
     [self updateDetailForSelectedRow];
     self.statusLabel.stringValue = [NSString stringWithFormat:@"Updated %@ -> %@/%@. Approve Move and/or Rename independently.",
@@ -993,6 +2047,26 @@ static BOOL CKReadExactSelectedFileSingleFD(NSURL *fileURL,
     r.status = r.needsReview ? @"Needs review" : @"Ready";
 }
 
+- (void)detachCurrentWorkspaceIfIncompatibleWithFiles:(NSArray<NSURL *> *)files {
+    NSURL *keepWS = self.workspaceURL;
+    if (keepWS && CKIsVerifiedDisposableWorkspace(keepWS, nil)) {
+        for (NSURL *fu in files) {
+            if (!CKURLIsInsideWorkspace(fu, keepWS, nil)) { keepWS = nil; break; }
+        }
+    } else {
+        keepWS = nil;
+    }
+    if (!keepWS) {
+        // Detach regardless of workspaceScopedAccess; release ONLY scope owned by this attachment.
+        if (self.workspaceScopedAccess && self.workspaceURL) {
+            [self.workspaceURL stopAccessingSecurityScopedResource];
+            self.workspaceScopedAccess = NO;
+        }
+        self.workspaceURL = nil;
+        self.activeWorkspaceAuthID = nil;
+    }
+}
+
 - (void)chooseWorkspace:(id)sender {
     (void)sender;
     if (![self pilotEnabled]) return;
@@ -1049,24 +2123,10 @@ static BOOL CKReadExactSelectedFileSingleFD(NSURL *fileURL,
 
     // Individual file selection (single or multiple):
     // Analyze immediately using explicit file-selection permission ONLY.
-    // Do NOT require a separate workspace folder selection before analysis.
-    // Workspace write authorization is deferred until Apply/Undo.
-    NSURL *keepWS = self.workspaceURL;
-    if (keepWS && CKIsVerifiedDisposableWorkspace(keepWS, nil)) {
-        for (NSURL *fu in files) {
-            if (!CKURLIsInsideWorkspace(fu, keepWS, nil)) { keepWS = nil; break; }
-        }
-    } else {
-        keepWS = nil;
-    }
     [self.rows removeAllObjects];
     self.batchExecutedNeedsReload = NO;
     [self releaseSelectedFileScopes];
-    if (!keepWS && self.workspaceScopedAccess && self.workspaceURL) {
-        [self.workspaceURL stopAccessingSecurityScopedResource];
-        self.workspaceScopedAccess = NO;
-        self.workspaceURL = nil;
-    }
+    [self detachCurrentWorkspaceIfIncompatibleWithFiles:files];
     self.selectionIsFiles = YES;
     self.selectedFileURLs = [files copy];
     for (NSURL *fu in self.selectedFileURLs) {
@@ -1080,6 +2140,13 @@ static BOOL CKReadExactSelectedFileSingleFD(NSURL *fileURL,
 - (void)rescanWorkspace:(id)sender {
     (void)sender;
     if (![self pilotEnabled]) return;
+    if (self.workspaceURL && self.activeWorkspaceAuthID.length > 0) {
+        NSString *revalErr = nil;
+        if (![self revalidateActiveWorkspace:&revalErr]) {
+            self.statusLabel.stringValue = [NSString stringWithFormat:@"Rescan refused: %@", revalErr ?: @"workspace authorization invalid"];
+            return;
+        }
+    }
     if (self.selectionIsFiles && self.selectedFileURLs.count > 0) {
         [self discoverAndClassifySelectedFiles:self.selectedFileURLs workspace:self.workspaceURL];
     } else if (self.workspaceURL) {
@@ -1606,17 +2673,46 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
     }
     self.workspaceURL = candidateURL;
     self.workspaceScopedAccess = scoped;
+    self.activeWorkspaceAuthID = nil; // Session-owned scope.
     [self updateWorkspaceSummary];
     return YES;
 }
 
 - (BOOL)ensureAuthorizedWorkspaceForOperations:(NSArray<CKOrgRow *> *)targetRows {
-    // Reuse already-authorized session workspace immediately when it is valid and covers all approved files.
+    // 1. Revalidate already-active workspace (including persistent identity/marker) when covering all approved files.
     if (self.workspaceURL && [self canReuseWorkspace:self.workspaceURL forRows:targetRows reason:nil]) {
-        return YES;
+        if (self.activeWorkspaceAuthID.length > 0) {
+            if ([self revalidateActiveWorkspace:nil]) return YES;
+        } else {
+            return YES;
+        }
     }
-    // No redundant custom NSAlert: open the native folder picker directly,
-    // positioned at the suggested containing folder when available.
+    // 2. Check explicitly persisted authorized workspaces (must resolve, acquire scope, match identity & marker).
+    NSMutableArray<NSString *> *approvedPaths = [NSMutableArray array];
+    for (CKOrgRow *r in targetRows) {
+        if (!r.securityBlocked && (r.moveApproved || r.renameApproved) && r.sourcePath.length) {
+            [approvedPaths addObject:r.sourcePath];
+        }
+    }
+    CKAuthorizedWorkspace *matched = [self matchingAuthorizedWorkspaceForPaths:approvedPaths];
+    if (matched && matched.resolvedURL) {
+        if (CKResolveAndVerifyAuthorizedWorkspace(matched, YES) &&
+            [self canReuseWorkspace:matched.resolvedURL forRows:targetRows reason:nil]) {
+            // Attach WITHOUT altering selectionIsFiles or selectedFileURLs.
+            // activeWorkspaceAuthID marks that `matched` owns the security-scoped resource lifecycle.
+            if (self.workspaceScopedAccess && self.workspaceURL) {
+                [self.workspaceURL stopAccessingSecurityScopedResource];
+                self.workspaceScopedAccess = NO;
+            }
+            self.workspaceURL = matched.resolvedURL;
+            self.activeWorkspaceAuthID = matched.wsID;
+            [self updateWorkspaceSummary];
+            return YES;
+        }
+    }
+    // 3. No redundant custom NSAlert: open the native folder picker directly,
+    //    positioned at the suggested containing folder when available.
+    //    Session-only by default; user must explicitly check Remember to persist.
     NSOpenPanel *wp = [NSOpenPanel openPanel];
     wp.title = @"Authorize Disposable Workspace Folder";
     wp.message = @"Select the containing disposable workspace folder (with .cursorkitty-disposable-workspace) to run the approved operation(s). Your individual file selection scope will be preserved.";
@@ -1624,6 +2720,11 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
     wp.canChooseDirectories = YES;
     wp.canChooseFiles = NO;
     wp.allowsMultipleSelection = NO;
+    NSButton *rememberCB = [NSButton checkboxWithTitle:@"Remember this disposable workspace across restarts (optional)"
+                                                target:nil
+                                                action:nil];
+    rememberCB.state = NSControlStateValueOff;
+    wp.accessoryView = rememberCB;
     NSURL *hintDir = CKSuggestedContainingWorkspaceURL(targetRows);
     if (hintDir) {
         wp.directoryURL = hintDir;
@@ -1639,6 +2740,12 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
         self.statusLabel.stringValue = [NSString stringWithFormat:@"Refused: %@", reason ?: @"unverified workspace"];
         return NO;
     }
+    if (rememberCB.state == NSControlStateValueOn) {
+        NSString *pErr = nil;
+        if (![self persistAuthorizedWorkspaceURL:wp.URL error:&pErr]) {
+            self.statusLabel.stringValue = [NSString stringWithFormat:@"Authorized for this session only (could not save bookmark: %@).", pErr ?: @"unknown"];
+        }
+    }
     return YES;
 }
 
@@ -1646,6 +2753,10 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
     (void)sender;
     if (![self pilotEnabled] || !CKOrgAllNetworkDenied(CKOrgNetworkChecks())) {
         self.statusLabel.stringValue = @"Refused: pilot disabled or security preflight failed.";
+        return;
+    }
+    if (self.hasUnsavedProposalEdits) {
+        self.statusLabel.stringValue = @"Unsaved proposal changes exist. Click Update Selection (or press Enter in Filename) before applying.";
         return;
     }
     if (![self ensureAuthorizedWorkspaceForOperations:self.rows]) {
@@ -1680,8 +2791,8 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
             moveCnt += doMove ? 1 : 0;
             renCnt += doRename ? 1 : 0;
             NSString *finalName = doRename ? op.suggestedFilename : op.originalFilename;
-            NSString *destLabel = doMove ? r.destinationFolder : r.sourcePath.stringByDeletingLastPathComponent.lastPathComponent;
-            [summary appendFormat:@"• %@ -> %@/%@ (%@)\n", op.originalFilename, destLabel, finalName,
+            NSString *finalFullPath = [targetDir stringByAppendingPathComponent:finalName];
+            [summary appendFormat:@"• %@\n  -> %@ (%@)\n\n", op.originalPath, finalFullPath,
              (doMove && doRename) ? @"move+rename" : (doMove ? @"move only" : @"rename only")];
         }
         [frozenPlan addObject:op];
@@ -1690,12 +2801,20 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
         self.statusLabel.stringValue = @"No eligible approved operations (select Move and/or Rename).";
         return;
     }
+    NSDictionary *wsSnap = [self captureWorkspaceSnapshot:self.workspaceURL];
     NSAlert *a = [[NSAlert alloc] init];
     a.messageText = [NSString stringWithFormat:@"Confirm %lu move(s) and %lu rename(s)?", (unsigned long)moveCnt, (unsigned long)renCnt];
     a.informativeText = [summary stringByAppendingString:@"\nAtomic no-overwrite only. Nothing is deleted."];
     [a addButtonWithTitle:@"Apply"];
     [a addButtonWithTitle:@"Cancel"];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
+
+    // Revalidate exact originally approved workspace identity immediately before execution.
+    NSString *postConfirmErr = nil;
+    if (![self revalidateApprovedSnapshot:wsSnap reason:&postConfirmErr]) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Refused: %@", postConfirmErr ?: @"workspace changed during confirmation"];
+        return;
+    }
 
     NSArray<CKOperationResult *> *res = CKExecuteApprovedBatch(frozenPlan, self.workspaceURL, self.journalURL, nil);
     NSUInteger mvOnly = 0, renOnly = 0, bothCnt = 0, skipCnt = 0, failCnt = 0;
@@ -1795,16 +2914,22 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
         return;
     }
     NSString *wsReason = nil;
-    if (!CKIsVerifiedDisposableWorkspace(self.workspaceURL, &wsReason)) {
+    if (![self revalidateActiveWorkspace:&wsReason]) {
         self.statusLabel.stringValue = [NSString stringWithFormat:@"Undo refused: %@", wsReason ?: @"workspace is no longer verified."];
         return;
     }
+    NSDictionary *wsSnap = [self captureWorkspaceSnapshot:self.workspaceURL];
     NSAlert *a = [[NSAlert alloc] init];
     a.messageText = @"Undo last completed operation?";
     a.informativeText = @"Restores the moved file atomically only if identity, checksum, and original path are unchanged.";
     [a addButtonWithTitle:@"Undo"];
     [a addButtonWithTitle:@"Cancel"];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
+    NSString *postConfirmErr = nil;
+    if (![self revalidateApprovedSnapshot:wsSnap reason:&postConfirmErr]) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Undo refused: %@", postConfirmErr ?: @"workspace changed during confirmation"];
+        return;
+    }
     CKOperationResult *r = CKUndoLastOperation(self.workspaceURL, self.journalURL);
     if (r.success) {
         BOOL corrupt = NO;
@@ -1828,16 +2953,22 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
         return;
     }
     NSString *wsReason = nil;
-    if (!CKIsVerifiedDisposableWorkspace(self.workspaceURL, &wsReason)) {
+    if (![self revalidateActiveWorkspace:&wsReason]) {
         self.statusLabel.stringValue = [NSString stringWithFormat:@"Undo batch refused: %@", wsReason ?: @"workspace is no longer verified."];
         return;
     }
+    NSDictionary *wsSnap = [self captureWorkspaceSnapshot:self.workspaceURL];
     NSAlert *a = [[NSAlert alloc] init];
     a.messageText = @"Undo last completed batch?";
     a.informativeText = @"Files are restored one at a time (not whole-batch atomic). Partial failures are possible if any file changed or collides.";
     [a addButtonWithTitle:@"Undo Batch"];
     [a addButtonWithTitle:@"Cancel"];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
+    NSString *postConfirmErr = nil;
+    if (![self revalidateApprovedSnapshot:wsSnap reason:&postConfirmErr]) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Undo batch refused: %@", postConfirmErr ?: @"workspace changed during confirmation"];
+        return;
+    }
     NSArray<CKOperationResult *> *res = CKUndoLastBatch(self.workspaceURL, self.journalURL);
     BOOL corrupt = NO;
     NSArray<NSDictionary *> *journalEntries = CKLoadOperationJournalStrict(self.journalURL, &corrupt, nil);
@@ -1861,9 +2992,19 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
                                     (unsigned long)undoneCnt, (unsigned long)failedCnt];
 }
 
+- (BOOL)tableView:(NSTableView *)tv shouldSelectRow:(NSInteger)row {
+    if (tv == self.tableView && self.hasUnsavedProposalEdits && row != tv.selectedRow) {
+        self.statusLabel.stringValue = @"Unsaved proposal changes exist. Click Update Selection (or press Enter) before switching rows.";
+        return NO;
+    }
+    return YES;
+}
+
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     (void)notification;
-    [self updateDetailForSelectedRow];
+    if (!self.hasUnsavedProposalEdits) {
+        [self updateDetailForSelectedRow];
+    }
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tv { (void)tv; return (NSInteger)self.rows.count; }
@@ -1924,6 +3065,11 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
 }
 - (void)toggleMove:(NSButton *)s {
     if (![self pilotEnabled] || self.batchExecutedNeedsReload) return;
+    if (self.hasUnsavedProposalEdits) {
+        self.statusLabel.stringValue = @"Unsaved proposal changes exist. Click Update Selection (or press Enter) before changing approvals.";
+        s.state = (s.state == NSControlStateValueOn) ? NSControlStateValueOff : NSControlStateValueOn;
+        return;
+    }
     CKOrgRow *r = self.rows[(NSUInteger)s.tag];
     r.moveApproved = (!r.securityBlocked && !CKIsNoOpMove(r, self.workspaceURL) && s.state == NSControlStateValueOn);
     // Deselecting Move must NOT reset or disable Rename.
@@ -1933,6 +3079,11 @@ static NSURL * _Nullable CKSuggestedContainingWorkspaceURL(NSArray<CKOrgRow *> *
 }
 - (void)toggleRename:(NSButton *)s {
     if (![self pilotEnabled] || self.batchExecutedNeedsReload) return;
+    if (self.hasUnsavedProposalEdits) {
+        self.statusLabel.stringValue = @"Unsaved proposal changes exist. Click Update Selection (or press Enter) before changing approvals.";
+        s.state = (s.state == NSControlStateValueOn) ? NSControlStateValueOff : NSControlStateValueOn;
+        return;
+    }
     CKOrgRow *r = self.rows[(NSUInteger)s.tag];
     r.renameApproved = (!r.securityBlocked && !CKIsNoOpRename(r) && s.state == NSControlStateValueOn);
     [self.tableView reloadData];
@@ -1973,6 +3124,8 @@ static int CKRunVerifyIsolation(const char *probePath) {
         return (netDenied && fsOK) ? 0 : 1;
     }
 }
+
+static BOOL CKIsIsolatedTestStorePath(const char *storePath);
 
 static int CKRunTestOrganizer(void) {
     @autoreleasepool {
@@ -2651,6 +3804,273 @@ static int CKRunTestOrganizer(void) {
                                                                       app.selectionIsFiles &&
                                                                       [dHash isEqual:(CKSHA256OfFile(directFile) ?: @"")]);
 
+        // 28. v0.10 Persistent directory authorization tests:
+        //     roundtrip (multiple workspaces), corruption fail-closed, duplicate/overlap rejection,
+        //     identity mismatch on replacement, missing marker, relocation, A does not authorize B,
+        //     revocation (single/all/write-failure fail-safe), scope preservation, stale/invalid data.
+        NSURL *authTestDir = [tmp URLByAppendingPathComponent:@"AuthStoreTest" isDirectory:YES];
+        [fm createDirectoryAtURL:authTestDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        NSURL *wsA = [authTestDir URLByAppendingPathComponent:@"WorkspaceA" isDirectory:YES];
+        NSURL *wsB = [authTestDir URLByAppendingPathComponent:@"WorkspaceB" isDirectory:YES];
+        NSURL *wsChild = [wsA URLByAppendingPathComponent:@"SubChild" isDirectory:YES];
+        [fm createDirectoryAtURL:wsChild withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        [fm createDirectoryAtURL:wsB withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        [@"ok" writeToURL:[wsA URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"ok" writeToURL:[wsChild URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"ok" writeToURL:[wsB URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        NSURL *testStore = [authTestDir URLByAppendingPathComponent:@"authorized-workspaces.plist"];
+        CKFileOrganizerApp *v10 = [[CKFileOrganizerApp alloc] init];
+        v10.authStoreURL = testStore;
+        BOOL savedA = [v10 persistAuthorizedWorkspaceURL:wsA error:nil];
+        BOOL savedB = [v10 persistAuthorizedWorkspaceURL:wsB error:nil];
+        // Reload in a fresh app instance (no scanning).
+        CKFileOrganizerApp *v10Reload = [[CKFileOrganizerApp alloc] init];
+        v10Reload.authStoreURL = testStore;
+        NSString *loadWarn = nil;
+        [v10Reload loadAuthorizedWorkspacesWithoutScanning:&loadWarn];
+        BOOL multiWSOK = (savedA && savedB && !loadWarn && v10Reload.authorizedWorkspaces.count == 2 &&
+                          [v10Reload.authorizedWorkspaces[0].status isEqual:@"Authorized"] &&
+                          [v10Reload.authorizedWorkspaces[1].status isEqual:@"Authorized"]);
+        report[@"v10_bookmark_store_roundtrip_multi"] = @(multiWSOK);
+
+        // Duplicate & overlapping workspace authorization rejected.
+        BOOL dupRejected = ![v10 persistAuthorizedWorkspaceURL:wsA error:nil];
+        BOOL overlapRejected = ![v10 persistAuthorizedWorkspaceURL:wsChild error:nil];
+        report[@"v10_bookmark_duplicate_and_overlap_rejected"] = @(dupRejected && overlapRejected);
+
+        // Authorized workspace A does NOT authorize unrelated directory B.
+        CKFileOrganizerApp *onlyA = [[CKFileOrganizerApp alloc] init];
+        onlyA.authStoreURL = [authTestDir URLByAppendingPathComponent:@"only-a.plist"];
+        [onlyA persistAuthorizedWorkspaceURL:wsA error:nil];
+        [onlyA loadAuthorizedWorkspacesWithoutScanning:nil];
+        NSURL *fileInA = [wsA URLByAppendingPathComponent:@"a.txt"];
+        NSURL *fileInB = [wsB URLByAppendingPathComponent:@"b.txt"];
+        [@"a" writeToURL:fileInA atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"b" writeToURL:fileInB atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BOOL matchesA = ([onlyA matchingAuthorizedWorkspaceForPaths:@[fileInA.path]] != nil);
+        BOOL rejectsB = ([onlyA matchingAuthorizedWorkspaceForPaths:@[fileInB.path]] == nil);
+        report[@"v10_bookmark_dir_a_does_not_authorize_b"] = @(matchesA && rejectsB);
+
+        // Scope preservation: matching persisted workspace during Apply keeps selectionIsFiles=YES.
+        onlyA.selectionIsFiles = YES;
+        onlyA.selectedFileURLs = @[fileInA];
+        CKOrgRow *rowInA = [[CKOrgRow alloc] init];
+        rowInA.originalFilename = @"a.txt"; rowInA.sourcePath = fileInA.path; rowInA.renameApproved = YES;
+        BOOL matchedScope = [onlyA ensureAuthorizedWorkspaceForOperations:@[rowInA]];
+        report[@"v10_bookmark_scope_preservation_on_match"] = @(matchedScope && onlyA.selectionIsFiles && onlyA.selectedFileURLs.count == 1);
+
+        // Missing disposable-workspace marker fails verification.
+        NSURL *markerB = [wsB URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"];
+        [fm removeItemAtURL:markerB error:nil];
+        CKAuthorizedWorkspace *recB = v10Reload.authorizedWorkspaces[1];
+        BOOL mkFail = !CKResolveAndVerifyAuthorizedWorkspace(recB, NO);
+        BOOL mkStatusOK = [recB.status isEqual:@"Missing marker"];
+        [@"ok" writeToURL:markerB atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        report[@"v10_bookmark_marker_removed_refused"] = @(mkFail && mkStatusOK);
+
+        // Directory replaced (new inode) MUST be rejected (Identity mismatch, Stale, or Invalid).
+        NSURL *wsRep = [authTestDir URLByAppendingPathComponent:@"WorkspaceRep" isDirectory:YES];
+        [fm createDirectoryAtURL:wsRep withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        [@"ok" writeToURL:[wsRep URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CKAuthorizedWorkspace *repRec = CKCreateAuthorizedWorkspaceRecord(wsRep, nil);
+        [fm removeItemAtURL:wsRep error:nil];
+        [fm createDirectoryAtURL:wsRep withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        [@"ok" writeToURL:[wsRep URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSSet *repRejectStatuses = [NSSet setWithArray:@[@"Identity mismatch", @"Stale", @"Invalid"]];
+        BOOL idMismatch = (!CKResolveAndVerifyAuthorizedWorkspace(repRec, NO) &&
+                           [repRejectStatuses containsObject:repRec.status]);
+        report[@"v10_bookmark_dir_replaced_identity_mismatch"] = @(idMismatch);
+
+        // Directory relocated (same inode, different path) MUST be rejected (Relocated, Stale, or Invalid).
+        NSURL *wsMoved = [authTestDir URLByAppendingPathComponent:@"WorkspaceMoved" isDirectory:YES];
+        CKAuthorizedWorkspace *relRec = CKCreateAuthorizedWorkspaceRecord(wsRep, nil);
+        [fm moveItemAtURL:wsRep toURL:wsMoved error:nil];
+        NSSet *relRejectStatuses = [NSSet setWithArray:@[@"Relocated", @"Stale", @"Invalid"]];
+        BOOL relFail = (!CKResolveAndVerifyAuthorizedWorkspace(relRec, NO) &&
+                        [relRejectStatuses containsObject:relRec.status]);
+        report[@"v10_bookmark_relocated_dir_refused"] = @(relFail);
+
+        // Invalid/corrupted bookmark data fails cleanly.
+        CKAuthorizedWorkspace *badBM = [[CKAuthorizedWorkspace alloc] init];
+        badBM.bookmarkData = [@"not-a-valid-bookmark" dataUsingEncoding:NSUTF8StringEncoding];
+        badBM.storedPath = wsA.path;
+        BOOL badBMRejected = (!CKResolveAndVerifyAuthorizedWorkspace(badBM, NO) && [badBM.status isEqual:@"Invalid"]);
+        report[@"v10_bookmark_invalid_data_rejected"] = @(badBMRejected);
+
+        // Corrupted store plist fails closed.
+        NSURL *badStore = [authTestDir URLByAppendingPathComponent:@"bad-store.plist"];
+        [@"not a plist" writeToURL:badStore atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BOOL sCorrupt = NO;
+        report[@"v10_bookmark_store_corruption_fails_closed"] = @(CKLoadAuthorizedWorkspaces(badStore, &sCorrupt, nil) == nil && sCorrupt);
+
+        // Single revocation leaves other workspace intact; write-failure never claims success; revoke all clears store.
+        NSString *idA = v10Reload.authorizedWorkspaces[0].wsID;
+        BOOL revAOK = [v10Reload revokeAuthorizedWorkspaceID:idA error:nil];
+        BOOL onlyBLeft = (v10Reload.authorizedWorkspaces.count == 1 && [v10Reload.authorizedWorkspaces[0].storedPath isEqual:wsB.path]);
+        NSURL *roAuthDir = [authTestDir URLByAppendingPathComponent:@"ro-auth" isDirectory:YES];
+        [fm createDirectoryAtURL:roAuthDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0500} error:nil];
+        v10Reload.authStoreURL = [roAuthDir URLByAppendingPathComponent:@"locked.plist"];
+        BOOL failSafeRev = ![v10Reload revokeAllAuthorizedWorkspaces:nil];
+        BOOL stillHasB = (v10Reload.authorizedWorkspaces.count == 1);
+        chmod(roAuthDir.fileSystemRepresentation, 0700);
+        v10Reload.authStoreURL = testStore;
+        BOOL revAllOK = [v10Reload revokeAllAuthorizedWorkspaces:nil];
+        report[@"v10_bookmark_revoke_single_and_all_and_fail_safe"] = @(revAOK && onlyBLeft && failSafeRev && stillHasB &&
+                                                                        revAllOK && v10Reload.authorizedWorkspaces.count == 0);
+
+        [onlyA releaseAllPersistentWorkspaceScopes];
+        [v10 releaseAllPersistentWorkspaceScopes];
+        [v10Reload releaseAllPersistentWorkspaceScopes];
+
+        // 29. Proposal editing workflow fixes:
+        //     unsaved edit tracking disables Apply, Enter in filename updates (no Apply keyEquivalent),
+        //     saveManualOverride retains selected row, selective revocation targets selected index,
+        //     and re-authorize updates the targeted entry cleanly.
+        CKFileOrganizerApp *uiApp = [[CKFileOrganizerApp alloc] init];
+        uiApp.optInCheckbox = [NSButton checkboxWithTitle:@"" target:nil action:nil];
+        uiApp.optInCheckbox.state = NSControlStateValueOn;
+        uiApp.applyBtn = [[NSButton alloc] initWithFrame:NSZeroRect];
+        uiApp.statusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 20)];
+        uiApp.editNameField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
+        uiApp.editDestPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 150, 24) pullsDown:NO];
+        [uiApp.editDestPopup addItemsWithTitles:CKApprovedDestinationFolders()];
+        uiApp.tableView = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 400, 100)];
+        uiApp.tableView.dataSource = uiApp;
+        uiApp.tableView.delegate = uiApp;
+
+        CKOrgRow *edRow = [[CKOrgRow alloc] init];
+        edRow.originalFilename = @"orig.txt"; edRow.proposedFilename = @"sug.txt";
+        edRow.destinationFolder = @"Finance"; edRow.category = @"Finance";
+        edRow.sourcePath = [selWS URLByAppendingPathComponent:@"orig.txt"].path;
+        edRow.moveApproved = YES; edRow.renameApproved = YES;
+        [uiApp.rows addObject:edRow];
+        [uiApp.tableView reloadData];
+        [uiApp.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        uiApp.editNameField.stringValue = @"unsaved.txt";
+        [uiApp.editDestPopup selectItemWithTitle:@"Finance"];
+        [uiApp refreshUnsavedEditState];
+        BOOL unsavedDisablesApply = (uiApp.hasUnsavedProposalEdits && !uiApp.applyBtn.enabled);
+
+        [uiApp saveManualOverride:nil];
+        BOOL retainedAfterSave = (!uiApp.hasUnsavedProposalEdits &&
+                                  uiApp.tableView.selectedRow == 0 &&
+                                  [edRow.proposedFilename isEqual:@"unsaved.txt"] &&
+                                  !edRow.renameApproved && edRow.moveApproved);
+        report[@"v10_unsaved_edits_and_selection_retained"] = @(unsavedDisablesApply && retainedAfterSave);
+
+        // Re-authorize updates targeted workspace entry cleanly.
+        NSURL *reauthStore = [authTestDir URLByAppendingPathComponent:@"reauth.plist"];
+        CKFileOrganizerApp *raApp = [[CKFileOrganizerApp alloc] init];
+        raApp.authStoreURL = reauthStore;
+        [raApp persistAuthorizedWorkspaceURL:wsA error:nil];
+        NSString *raID = raApp.authorizedWorkspaces.firstObject.wsID;
+        BOOL raOK = [raApp reauthorizeWorkspaceID:raID newURL:wsA error:nil];
+        [raApp releaseAllPersistentWorkspaceScopes];
+        report[@"v10_reauthorize_workspace_ok"] = @(raOK && raApp.authorizedWorkspaces.count == 1 &&
+                                                    [raApp.authorizedWorkspaces.firstObject.wsID isEqual:raID]);
+
+        // 30. Final v0.10 hardening regression checks:
+        //     a) Broad/home/protected system directories rejected even for persistent bookmarks.
+        BOOL sysRejected = (!CKCreateAuthorizedWorkspaceRecord([NSURL fileURLWithPath:@"/System" isDirectory:YES], nil) &&
+                            !CKCreateAuthorizedWorkspaceRecord([NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES], nil) &&
+                            !CKCreateAuthorizedWorkspaceRecord([NSURL fileURLWithPath:@"/Library" isDirectory:YES], nil) &&
+                            !CKCreateAuthorizedWorkspaceRecord([NSURL fileURLWithPath:@"/Applications" isDirectory:YES], nil) &&
+                            !CKCreateAuthorizedWorkspaceRecord([NSURL fileURLWithPath:@"/tmp" isDirectory:YES], nil));
+        report[@"v10_harden_system_and_home_rejected"] = @(sysRejected);
+
+        //     b) Corrupt authorization store refuses overwrite/save (no silent replacement).
+        CKFileOrganizerApp *corruptApp = [[CKFileOrganizerApp alloc] init];
+        corruptApp.authStoreURL = badStore;
+        [corruptApp loadAuthorizedWorkspacesWithoutScanning:nil];
+        BOOL refuseSaveOverCorrupt = ![corruptApp persistAuthorizedWorkspaceURL:wsA error:nil];
+        BOOL refuseRevokeOverCorrupt = ![corruptApp revokeAllAuthorizedWorkspaces:nil];
+        report[@"v10_harden_corrupt_store_not_overwritten"] = @(corruptApp.authStoreCorrupt &&
+                                                                  refuseSaveOverCorrupt &&
+                                                                  refuseRevokeOverCorrupt);
+
+        //     c) Stale concurrent instance CANNOT resurrect a revoked entry.
+        NSURL *concStore = [authTestDir URLByAppendingPathComponent:@"conc.plist"];
+        CKFileOrganizerApp *inst1 = [[CKFileOrganizerApp alloc] init];
+        CKFileOrganizerApp *inst2 = [[CKFileOrganizerApp alloc] init];
+        inst1.authStoreURL = concStore;
+        inst2.authStoreURL = concStore;
+        [inst1 persistAuthorizedWorkspaceURL:wsA error:nil];
+        [inst2 loadAuthorizedWorkspacesWithoutScanning:nil];
+        NSString *idInConc = inst1.authorizedWorkspaces.firstObject.wsID;
+        BOOL inst2Rev = [inst2 revokeAuthorizedWorkspaceID:idInConc error:nil];
+        // Stale inst1 still thinks wsA is in memory; persisting wsB must reload disk first and NOT resurrect wsA.
+        BOOL inst1AddB = [inst1 persistAuthorizedWorkspaceURL:wsB error:nil];
+        NSArray<CKAuthorizedWorkspace *> *finalDisk = CKLoadAuthorizedWorkspaces(concStore, nil, nil);
+        BOOL noResurrection = (inst2Rev && inst1AddB && finalDisk.count == 1 &&
+                               [finalDisk[0].storedPath isEqual:CKCanonicalDirPath(wsB.path)]);
+        [inst1 releaseAllPersistentWorkspaceScopes];
+        [inst2 releaseAllPersistentWorkspaceScopes];
+        report[@"v10_harden_no_stale_revocation_resurrection"] = @(noResurrection);
+
+        //     d) Switching workspace A -> B via real detachCurrentWorkspaceIfIncompatibleWithFiles:
+        //        clears activeWorkspaceAuthID & workspaceURL regardless of workspaceScopedAccess,
+        //        while preserving unrelated remembered folders.
+        CKFileOrganizerApp *swApp = [[CKFileOrganizerApp alloc] init];
+        swApp.authStoreURL = concStore;
+        [swApp loadAuthorizedWorkspacesWithoutScanning:nil];
+        swApp.workspaceURL = wsB;
+        swApp.workspaceScopedAccess = NO; // scope owned by persistent record, NOT session attachment
+        swApp.activeWorkspaceAuthID = swApp.authorizedWorkspaces.firstObject.wsID;
+        [swApp detachCurrentWorkspaceIfIncompatibleWithFiles:@[fileInA]];
+        BOOL detachedByRealPath = (swApp.workspaceURL == nil &&
+                                   swApp.activeWorkspaceAuthID == nil &&
+                                   swApp.authorizedWorkspaces.count == 1);
+        report[@"v10_harden_switch_preserves_remembered"] = @(detachedByRealPath);
+
+        //     e) Opening/reloading Authorized Folders while persistent workspace is attached
+        //        preserves activeWorkspaceAuthID iff disk record is still valid, and clears it if revoked.
+        swApp.workspaceURL = wsB;
+        swApp.activeWorkspaceAuthID = swApp.authorizedWorkspaces.firstObject.wsID;
+        [swApp loadAuthorizedWorkspacesWithoutScanning:nil];
+        BOOL reloadKeepsValid = (swApp.activeWorkspaceAuthID != nil && swApp.workspaceURL != nil);
+        // Simulate external revocation on disk and verify revalidateActiveWorkspace: refuses!
+        [inst2 revokeAllAuthorizedWorkspaces:nil];
+        BOOL externalRevDetected = ![swApp revalidateActiveWorkspace:nil] && swApp.workspaceURL == nil && swApp.activeWorkspaceAuthID == nil;
+        [swApp releaseAllPersistentWorkspaceScopes];
+        report[@"v10_harden_reload_and_external_revocation"] = @(reloadKeepsValid && externalRevDetected);
+
+        //     f) Post-confirmation snapshot revalidation refuses if workspace marker is removed or replaced.
+        NSURL *snapWS = [authTestDir URLByAppendingPathComponent:@"SnapWS" isDirectory:YES];
+        [fm createDirectoryAtURL:snapWS withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        NSURL *snapMarker = [snapWS URLByAppendingPathComponent:@".cursorkitty-disposable-workspace"];
+        [@"ok" writeToURL:snapMarker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CKFileOrganizerApp *snapApp = [[CKFileOrganizerApp alloc] init];
+        snapApp.workspaceURL = snapWS;
+        NSDictionary *snapBefore = [snapApp captureWorkspaceSnapshot:snapWS];
+        BOOL snapOKBefore = [snapApp revalidateApprovedSnapshot:snapBefore reason:nil];
+        [fm removeItemAtURL:snapMarker error:nil];
+        BOOL snapRefusedAfter = ![snapApp revalidateApprovedSnapshot:snapBefore reason:nil];
+        report[@"v10_harden_post_confirm_snapshot_reval"] = @(snapOKBefore && snapRefusedAfter);
+
+        //     g) Store group/world-readable permissions rejected (must be 0600).
+        NSURL *looseStore = [authTestDir URLByAppendingPathComponent:@"loose.plist"];
+        [@"[]" writeToURL:looseStore atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(looseStore.fileSystemRepresentation, 0644);
+        BOOL looseCorrupt = NO;
+        report[@"v10_harden_loose_store_perms_rejected"] = @(CKLoadAuthorizedWorkspaces(looseStore, &looseCorrupt, nil) == nil && looseCorrupt);
+
+        //     h) Real pw_dir home directory rejected even inside App Sandbox.
+        struct passwd *pwTest = getpwuid(getuid());
+        NSString *realHomeTest = (pwTest && pwTest->pw_dir) ? [NSString stringWithUTF8String:pwTest->pw_dir] : NSHomeDirectory();
+        report[@"v10_harden_real_pwdir_home_rejected"] = @(CKIsBroadOrSystemDirectory(realHomeTest) &&
+                                                           CKIsBroadOrSystemDirectory([realHomeTest stringByAppendingPathComponent:@"Documents"]));
+
+        //     i) Diagnostic CLI guard rejects arbitrary non-test-dir paths.
+        report[@"v10_harden_cli_guard_strict_dir"] = @(!CKIsIsolatedTestStorePath("/tmp/arbitrary.plist") &&
+                                                       !CKIsIsolatedTestStorePath("/Users/demo/authorized-workspaces.plist") &&
+                                                       CKIsIsolatedTestStorePath([[CKOrgAppSupportDir() URLByAppendingPathComponent:@"v010-cli-test/t.plist"].path UTF8String]));
+
+        //     j) Unsaved proposal edits block row selection change.
+        uiApp.hasUnsavedProposalEdits = YES;
+        BOOL blockRowSwitch = ![uiApp tableView:uiApp.tableView shouldSelectRow:1];
+        report[@"v10_harden_unsaved_blocks_row_switch"] = @(blockRowSwitch);
+
         [fm removeItemAtURL:tmp error:nil];
         [fm removeItemAtURL:outside error:nil];
         BOOL allOK = YES;
@@ -2662,10 +4082,101 @@ static int CKRunTestOrganizer(void) {
     }
 }
 
+static BOOL CKIsIsolatedTestStorePath(const char *storePath) {
+    if (!storePath || !*storePath) return NO;
+    NSString *raw = [NSString stringWithUTF8String:storePath];
+    for (NSString *comp in raw.pathComponents) {
+        if ([comp isEqual:@".."]) return NO;
+    }
+    if (CKPathHasSymlinkComponent(raw)) return NO;
+    NSString *cand = raw.stringByStandardizingPath;
+    NSString *allowedRoot = [[CKOrgAppSupportDir() URLByAppendingPathComponent:@"v010-cli-test" isDirectory:YES].path stringByStandardizingPath];
+    return [cand hasPrefix:[allowedRoot stringByAppendingString:@"/"]];
+}
+
+static int CKRunV10BookmarkStore(const char *storePath, const char *wsPath) {
+    @autoreleasepool {
+        if (!CKIsIsolatedTestStorePath(storePath)) {
+            fwrite("{\"ok\":false,\"error\":\"Diagnostic CLI refused on production store\"}\n", 1, 66, stdout);
+            return 2;
+        }
+        NSURL *storeURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:storePath]];
+        NSURL *wsURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:wsPath] isDirectory:YES];
+        CKFileOrganizerApp *app = [[CKFileOrganizerApp alloc] init];
+        app.authStoreURL = storeURL;
+        NSString *err = nil;
+        [app loadAuthorizedWorkspacesWithoutScanning:nil];
+        BOOL ok = [app persistAuthorizedWorkspaceURL:wsURL error:&err];
+        [app releaseAllPersistentWorkspaceScopes];
+        NSDictionary *rep = @{@"action": @"store", @"ok": @(ok), @"error": err ?: @""};
+        NSData *j = [NSJSONSerialization dataWithJSONObject:rep options:NSJSONWritingPrettyPrinted error:nil];
+        if (j) { fwrite(j.bytes, 1, j.length, stdout); fputc('\n', stdout); }
+        return ok ? 0 : 1;
+    }
+}
+
+static int CKRunV10BookmarkCheck(const char *storePath, const char *targetPath) {
+    @autoreleasepool {
+        if (!CKIsIsolatedTestStorePath(storePath)) {
+            fwrite("{\"ok\":false,\"error\":\"Diagnostic CLI refused on production store\"}\n", 1, 66, stdout);
+            return 2;
+        }
+        NSURL *storeURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:storePath]];
+        NSString *tPath = [NSString stringWithUTF8String:targetPath];
+        CKFileOrganizerApp *app = [[CKFileOrganizerApp alloc] init];
+        app.authStoreURL = storeURL;
+        NSString *warn = nil;
+        [app loadAuthorizedWorkspacesWithoutScanning:&warn];
+        NSMutableArray *items = [NSMutableArray array];
+        for (CKAuthorizedWorkspace *rec in app.authorizedWorkspaces) {
+            [items addObject:@{
+                @"name": rec.displayName ?: @"",
+                @"path": rec.storedPath ?: @"",
+                @"status": rec.status ?: @"",
+                @"detail": rec.detail ?: @"",
+            }];
+        }
+        BOOL matched = ([app matchingAuthorizedWorkspaceForPaths:@[tPath]] != nil);
+        [app releaseAllPersistentWorkspaceScopes];
+        NSDictionary *rep = @{
+            @"action": @"check",
+            @"store_warning": warn ?: @"",
+            @"count": @(items.count),
+            @"target_authorized": @(matched),
+            @"entries": items,
+        };
+        NSData *j = [NSJSONSerialization dataWithJSONObject:rep options:NSJSONWritingPrettyPrinted error:nil];
+        if (j) { fwrite(j.bytes, 1, j.length, stdout); fputc('\n', stdout); }
+        return matched ? 0 : 1;
+    }
+}
+
+static int CKRunV10BookmarkRevokeAll(const char *storePath) {
+    @autoreleasepool {
+        if (!CKIsIsolatedTestStorePath(storePath)) {
+            fwrite("{\"ok\":false,\"error\":\"Diagnostic CLI refused on production store\"}\n", 1, 66, stdout);
+            return 2;
+        }
+        NSURL *storeURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:storePath]];
+        CKFileOrganizerApp *app = [[CKFileOrganizerApp alloc] init];
+        app.authStoreURL = storeURL;
+        [app loadAuthorizedWorkspacesWithoutScanning:nil];
+        NSString *err = nil;
+        BOOL ok = [app revokeAllAuthorizedWorkspaces:&err];
+        NSDictionary *rep = @{@"action": @"revoke_all", @"ok": @(ok), @"error": err ?: @""};
+        NSData *j = [NSJSONSerialization dataWithJSONObject:rep options:NSJSONWritingPrettyPrinted error:nil];
+        if (j) { fwrite(j.bytes, 1, j.length, stdout); fputc('\n', stdout); }
+        return ok ? 0 : 1;
+    }
+}
+
 int main(int argc, const char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--verify-isolation") == 0) return CKRunVerifyIsolation(NULL);
     if (argc == 3 && strcmp(argv[1], "--verify-isolation") == 0) return CKRunVerifyIsolation(argv[2]);
     if (argc == 2 && strcmp(argv[1], "--test-file-organizer") == 0) return CKRunTestOrganizer();
+    if (argc == 4 && strcmp(argv[1], "--v010-bookmark-store") == 0) return CKRunV10BookmarkStore(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "--v010-bookmark-check") == 0) return CKRunV10BookmarkCheck(argv[2], argv[3]);
+    if (argc == 3 && strcmp(argv[1], "--v010-bookmark-revoke-all") == 0) return CKRunV10BookmarkRevokeAll(argv[2]);
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         CKFileOrganizerApp *delegate = [[CKFileOrganizerApp alloc] init];
