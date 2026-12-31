@@ -98,7 +98,8 @@ class ConversationTests(unittest.TestCase):
         assistant_source = (root / "kitty" / "assistant_ui.py").read_text(encoding="utf-8")
         app_source = (root / "kitty" / "app.py").read_text(encoding="utf-8")
         ui_source = (root / "kitty" / "conversation_ui.py").read_text(encoding="utf-8")
-        self.assertIn("if ai_controller is not None and ai_controller.config.enabled", assistant_source)
+        self.assertIn("if ai_controller is not None:", assistant_source)
+        self.assertIn("_handle_disabled_ai_message", ui_source)
         self.assertIn("talk(self, AI_CONTROLLER)", app_source)
         self.assertIn("infer_synthetic_adaptive_async", ui_source)
         self.assertIn("Clear Conversation", ui_source)
@@ -120,6 +121,19 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(action_is_current(7, 8, True, False))
         self.assertFalse(action_is_current(7, 7, False, False))
         self.assertFalse(action_is_current(7, 7, True, True))
+
+    def test_unfinished_think_block_is_stripped_and_no_think_enabled(self):
+        from kitty.conversation import SYSTEM_PROMPT
+        self.assertTrue(SYSTEM_PROMPT.startswith("/no_think"))
+        self.assertIn("Snow", SYSTEM_PROMPT)
+        self.assertIn("Shadow", SYSTEM_PROMPT)
+        unfinished = parse_model_reply("<think>\nLet me reason forever without closing")
+        self.assertNotIn("<think>", unfinished.text)
+        self.assertIsNone(unfinished.action)
+        self.assertTrue(len(unfinished.text) > 0)
+        closed = parse_model_reply('<think>internal</think>{"reply":"Cozy afternoon!","action":null}')
+        self.assertEqual(closed.text, "Cozy afternoon!")
+        self.assertIsNone(closed.action)
 
 
 if __name__ == "__main__":

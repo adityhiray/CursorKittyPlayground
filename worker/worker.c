@@ -103,7 +103,8 @@ static int ensure_model(int threads, int context_tokens, double *load_ms) {
 
     struct llama_context_params context_params = llama_context_default_params();
     context_params.n_ctx = (uint32_t)context_tokens;
-    context_params.n_batch = (uint32_t)context_tokens;
+    /* Cap compute batch buffer at 512 tokens to avoid allocating full n_ctx scratch buffers. */
+    context_params.n_batch = (uint32_t)(context_tokens < 512 ? context_tokens : 512);
     context_params.n_threads = threads;
     context_params.n_threads_batch = threads;
     g_context = llama_init_from_model(g_model, context_params);
@@ -125,7 +126,7 @@ static void handle_infer(const char *req_id, const char *line) {
         json_get_int(line, "context_tokens", &context_tokens) != 1 ||
         json_get_int(line, "max_generated_tokens", &max_tokens) != 1 ||
         json_get_int(line, "gpu_offload_layers", &gpu_layers) != 1 ||
-        threads < 1 || threads > 16 || context_tokens < 1024 ||
+        threads < 1 || threads > 16 || context_tokens < 512 ||
         context_tokens > MAX_INFER_CONTEXT || max_tokens < 1 || max_tokens > 512 ||
         gpu_layers != 0) {
         fputs("{\"id\":", stdout); json_write_escaped(stdout, req_id);

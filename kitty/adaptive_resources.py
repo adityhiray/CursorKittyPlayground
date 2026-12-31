@@ -21,22 +21,85 @@ class AdaptiveProfile:
     ram_budget_gb: float
     measured_peak_footprint_mib: float
     measured_peak_rss_mib: float
+    max_rss_budget_gb: float = 0.0
+
+    @property
+    def effective_rss_budget_gb(self) -> float:
+        return self.max_rss_budget_gb if self.max_rss_budget_gb > 0 else self.ram_budget_gb
 
 
-# Measured on Apple M3 16 GiB unified memory (CPU-only Qwen3 1.7B Q4_K_M).
-# Note: 2.0 GiB RSS budget is EXCLUDED because peak RSS reached 2206-2566 MiB.
+# Measured on Apple M3 16 GiB unified memory (CPU-only Qwen3 1.7B Q4_K_M, n_batch <= 512).
+# RSS budgets keep >= 2.5 GiB because mmap'd model pages raise RSS to 2118-2463 MiB.
+# Physical footprint (actual private dirty+compressed memory) is 1172-1565 MiB.
 VERIFIED_PROFILES: tuple[AdaptiveProfile, ...] = (
     AdaptiveProfile("Eco-1T-1024", cpu_threads=1, context_tokens=1024, ram_budget_gb=2.5,
-                    measured_peak_footprint_mib=1258.2, measured_peak_rss_mib=2206.0),
+                    measured_peak_footprint_mib=1228.2, measured_peak_rss_mib=2200.4, max_rss_budget_gb=2.5),
     AdaptiveProfile("Eco-2T-1024", cpu_threads=2, context_tokens=1024, ram_budget_gb=2.5,
-                    measured_peak_footprint_mib=1258.1, measured_peak_rss_mib=2230.2),
+                    measured_peak_footprint_mib=1228.2, measured_peak_rss_mib=2230.2, max_rss_budget_gb=2.5),
     AdaptiveProfile("Balanced-2T-2048", cpu_threads=2, context_tokens=2048, ram_budget_gb=2.5,
-                    measured_peak_footprint_mib=1370.2, measured_peak_rss_mib=2342.3),
+                    measured_peak_footprint_mib=1340.3, measured_peak_rss_mib=2312.4, max_rss_budget_gb=2.7),
     AdaptiveProfile("Performance-4T-2048", cpu_threads=4, context_tokens=2048, ram_budget_gb=2.5,
-                    measured_peak_footprint_mib=1370.2, measured_peak_rss_mib=2342.3),
+                    measured_peak_footprint_mib=1340.4, measured_peak_rss_mib=2270.1, max_rss_budget_gb=2.7),
     AdaptiveProfile("Extended-2T-4096", cpu_threads=2, context_tokens=4096, ram_budget_gb=3.0,
-                    measured_peak_footprint_mib=1594.4, measured_peak_rss_mib=2566.4),
+                    measured_peak_footprint_mib=1564.5, measured_peak_rss_mib=2463.1, max_rss_budget_gb=3.0),
 )
+
+# Physical-footprint-based profiles (footprint budget = measured peak footprint + >= 0.35 GiB headroom;
+# max_rss_budget_gb = separate mmap-inclusive RSS ceiling). Always paired with the full 1.5 GiB system reserve.
+FOOTPRINT_VERIFIED_PROFILES: tuple[AdaptiveProfile, ...] = (
+    AdaptiveProfile("Compact-1T-512", cpu_threads=1, context_tokens=512, ram_budget_gb=1.5,
+                    measured_peak_footprint_mib=1172.2, measured_peak_rss_mib=2118.4, max_rss_budget_gb=2.5),
+    AdaptiveProfile("Eco-1T-1024", cpu_threads=1, context_tokens=1024, ram_budget_gb=1.6,
+                    measured_peak_footprint_mib=1228.2, measured_peak_rss_mib=2200.4, max_rss_budget_gb=2.5),
+    AdaptiveProfile("Balanced-2T-2048", cpu_threads=2, context_tokens=2048, ram_budget_gb=1.7,
+                    measured_peak_footprint_mib=1340.3, measured_peak_rss_mib=2312.4, max_rss_budget_gb=2.7),
+    AdaptiveProfile("Extended-2T-4096", cpu_threads=2, context_tokens=4096, ram_budget_gb=2.0,
+                    measured_peak_footprint_mib=1564.5, measured_peak_rss_mib=2463.1, max_rss_budget_gb=3.0),
+)
+
+
+def select_adaptive_footprint_profile(
+    *,
+    max_ram_budget_gb: float | None = None,
+    max_cpu_threads: int = 2,
+    max_context_tokens: int = 4096,
+    system_available_gb: float | None,
+    prompt_tokens: int,
+    max_generated_tokens: int,
+    host_cpu_count: int = 8,
+    reserve_gb: float = MEMORY_RESERVE_GB,
+    profiles: tuple[AdaptiveProfile, ...] = FOOTPRINT_VERIFIED_PROFILES,
+) -> AdaptiveProfile | None:
+    """Select a safe measured physical-footprint profile within the 1.5 GiB reserve.
+
+    Prefers Balanced-2T-2048 for ordinary conversations when safely possible,
+    stepping down to Eco-1T-1024 / Compact-1T-512 under memory pressure, and
+    stepping up to Extended-2T-4096 only when required for prompt+response length.
+    """
+    if system_available_gb is None or not math.isfinite(system_available_gb) or system_available_gb < 0:
+        return None
+    avail_budget_cap = float(system_available_gb) - float(reserve_gb)
+    if max_ram_budget_gb is not None:
+        if not math.isfinite(max_ram_budget_gb) or max_ram_budget_gb < 1.0:
+            return None
+        avail_budget_cap = min(avail_budget_cap, float(max_ram_budget_gb))
+    cpu_cap = min(int(max_cpu_threads), max(1, int(host_cpu_count)))
+    required_ctx = max(1, int(prompt_tokens) + int(max_generated_tokens))
+    eligible = [
+        p for p in profiles
+        if p.cpu_threads <= cpu_cap
+        and p.ram_budget_gb <= avail_budget_cap
+        and p.context_tokens <= int(max_context_tokens)
+        and p.context_tokens >= required_ctx
+    ]
+    if not eligible:
+        return None
+    # Prefer Balanced-2T-2048 for ordinary conversations when eligible.
+    for p in eligible:
+        if p.name == "Balanced-2T-2048":
+            return p
+    # Otherwise pick the smallest context >= required_ctx (or largest affordable if stepping down).
+    return max(eligible, key=lambda p: (p.context_tokens <= 2048, p.context_tokens, p.cpu_threads, -p.ram_budget_gb))
 
 
 def estimate_prompt_tokens(text: str) -> int:

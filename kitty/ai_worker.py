@@ -767,7 +767,7 @@ class SandboxedWorkerClient:
         if not isinstance(prompt, str) or not prompt or len(prompt.encode("utf-8")) > MAX_SNIPPET_CHARS:
             raise ValueError("Synthetic prompt must be non-empty and within the worker text limit.")
         if (type(cpu_threads) is not int or not 1 <= cpu_threads <= 16 or
-                type(context_tokens) is not int or not 1024 <= context_tokens <= 8192 or
+                type(context_tokens) is not int or not 512 <= context_tokens <= 8192 or
                 type(max_generated_tokens) is not int or not 1 <= max_generated_tokens <= 512 or
                 type(gpu_offload_layers) is not int or gpu_offload_layers != 0):
             raise ValueError("Invalid CPU-only inference settings.")

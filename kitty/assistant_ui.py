@@ -145,7 +145,7 @@ def organize():
 
 
 def talk(controller, ai_controller=None):
-    if ai_controller is not None and ai_controller.config.enabled:
+    if ai_controller is not None:
         from .conversation_ui import show_conversation
         show_conversation(controller, ai_controller)
         return

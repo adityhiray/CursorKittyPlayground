@@ -1,4 +1,4 @@
-# CursorKitty Playground (v0.9)
+# CursorKitty Playground (v0.11)
 
 Native macOS desktop companion and separate sandboxed file-organization tools built with Python/PyObjC and Clang/AppKit (Apple Silicon / macOS). No Swift compilation required, no cloud AI, and no network access inside the sandboxed assistant or organizer.
 
@@ -10,7 +10,17 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests
 ./run.command
 ```
-Use the paw icon in the menu bar to choose Play & explore, Chase cursor, Rest here, Hide kitten, Reset onto nearest platform, Talk to Kitty, or Quit. The panel is click-through and polls window metadata four times per second while visible with no screen capture or telemetry by default.
+Use the paw icon in the menu bar to choose Play & explore, Chase cursor, Rest here, Hide kitten, Reset onto nearest platform, Talk to Kitty, Organize Files…, or Quit. The panel is click-through and polls window metadata four times per second while visible with no screen capture or telemetry by default.
+
+## Desktop Companion Integration & Adaptive Local Chat (v0.11)
+- **File Organizer Launch (`Organize Files…`)**: Launches the separate ad-hoc signed, App-Sandboxed `CursorKittyFileOrganizer.app` via native macOS APIs, reusing any running instance. No document contents, directory listings, or security-scoped bookmarks are passed between the companion and the organizer.
+- **Restored `Talk to Kitty…` Chat**: Opens directly from the menu bar with standard macOS responder-chain shortcuts (`Cmd+C`, `Cmd+V`, `Cmd+X`, `Cmd+A`, `Cmd+Z`, `Cmd+Shift+Z`), plain-text paste, `Enter` to send, `Shift+Enter` for newline, and status labels (`AI disabled`, `Loading model`, `AI ready`, `Reduced-resource mode`, `Generating response`, `Waiting for resources`, `Model unloaded`, `Insufficient memory`).
+- **Adaptive Physical-Footprint Inference (CPU-Only Qwen3 1.7B Q4_K_M)**:
+  - Measured profiles (`Compact-1T-512`, `Eco-1T-1024`, `Balanced-2T-2048`, `Extended-2T-4096`) enforce separate physical-footprint and mmap-inclusive RSS ceilings while preserving the full **1.5 GiB** system memory reserve and treating configured RAM/CPU caps as hard maximums.
+  - Uses Qwen3 non-thinking mode (`/no_think`) and strips closed or unfinished `<think>` blocks before display.
+  - Protects active profile/budget ownership from stale unload callbacks during worker replacement, preserves `_resource_blocked` until explicit recovery, and avoids re-entrant deadlock on `IsolationError` security lockout.
+  - **Cross-Process Mutual Exclusion**: `NativeMacResourceSampler` and `CursorKittyDocumentAssistant` share the advisory `model-load.lock` file inside the Document Assistant sandbox container so chat and document analysis cannot load models simultaneously.
+- **Known Live-Test Precondition**: The 6 legacy `AIActualControllerLLMTests` use a fixed `3.0 GiB` budget (`4.50 GiB` required with the `1.5 GiB` reserve) and legitimately refuse admission when available memory is below `4.50 GiB`.
 
 ## Controlled File Organizer (`CursorKittyFileOrganizer.app`, v0.10)
 A separate, ad-hoc signed, App-Sandboxed utility with **only** these entitlements:

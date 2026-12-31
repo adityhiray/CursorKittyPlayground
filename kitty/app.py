@@ -20,6 +20,7 @@ from .turn3d import TurnSequence
 from .temperament import Temperament
 from .motion import MotionState, angry_frame
 from .assistant_ui import talk, organize, privacy, vision_status, verify_worker_isolation, close_worker
+from .organizer_launcher import launch_or_activate_organizer
 from .ai_controller import AIResourceController, AIState
 from .ai_worker import stop_all_workers
 from .ai_config import AIResourceConfig
@@ -239,14 +240,16 @@ class Controller(F.NSObject):
 
         edit_item = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Edit", None, "")
         edit_menu = A.NSMenu.alloc().initWithTitle_("Edit")
-        for title, action, key in (
-            ("Undo", "undo:", "z"),
-            ("Cut", "cut:", "x"),
-            ("Copy", "copy:", "c"),
-            ("Paste", "paste:", "v"),
-            ("Select All", "selectAll:", "a"),
+        for title, action, key, mods in (
+            ("Undo", "undo:", "z", A.NSEventModifierFlagCommand),
+            ("Redo", "redo:", "Z", A.NSEventModifierFlagCommand | A.NSEventModifierFlagShift),
+            ("Cut", "cut:", "x", A.NSEventModifierFlagCommand),
+            ("Copy", "copy:", "c", A.NSEventModifierFlagCommand),
+            ("Paste", "paste:", "v", A.NSEventModifierFlagCommand),
+            ("Select All", "selectAll:", "a", A.NSEventModifierFlagCommand),
         ):
             mi = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, key)
+            mi.setKeyEquivalentModifierMask_(mods)
             edit_menu.addItem_(mi)
         edit_item.setSubmenu_(edit_menu)
         main_menu.addItem_(edit_item)
@@ -395,6 +398,7 @@ class Controller(F.NSObject):
         self.menu.addItem_(A.NSMenuItem.separatorItem())
         for title, selector in (
             ("Talk to Kitty…", "talkToKitty:"),
+            ("Organize Files…", "openFileOrganizer:"),
             ("Organize files (preview)…", "previewOrganization:"),
             ("Verify offline worker isolation…", "verifyWorkerIsolation:"),
             ("Assistant privacy…", "assistantPrivacy:"),
@@ -722,6 +726,15 @@ class Controller(F.NSObject):
     def talkToKitty_(self, sender):
         self.app.activateIgnoringOtherApps_(True)
         talk(self, AI_CONTROLLER)
+
+    def openFileOrganizer_(self, sender):
+        result = launch_or_activate_organizer()
+        if not result.get("ok"):
+            alert = A.NSAlert.alloc().init()
+            alert.setMessageText_("Could not open File Organizer")
+            alert.setInformativeText_(result.get("message", "CursorKittyFileOrganizer.app is unavailable."))
+            alert.addButtonWithTitle_("OK")
+            alert.runModal()
 
     def previewOrganization_(self, sender):
         self.app.activateIgnoringOtherApps_(True)

@@ -96,7 +96,9 @@ class AIResourceController:
         self._monitor_thread = None
         self._resource_blocked = False
         self._active_ram_budget_gb = None
+        self._active_rss_budget_gb = None
         self.active_profile_name = None
+        self._profile_owner_token = None
         self._security_generation = 1 if self.worker.locked_out else 0
         self.state = (AIState.SECURITY_LOCKOUT if self.worker.locked_out else
                       AIState.STANDBY if self.config.enabled else AIState.DISABLED)
@@ -146,14 +148,19 @@ class AIResourceController:
                 self.state = state
 
     def _worker_unloaded(self):
-        self._release_model_lock()
         with self._state_lock:
-            self._active_ram_budget_gb = None
-            self.active_profile_name = None
             if self.worker.locked_out:
                 self.state = AIState.SECURITY_LOCKOUT
-            elif self.config.enabled and self.state in (AIState.IDLE, AIState.PROCESSING):
+            # Ignore stale unload callbacks while a replacement request owns
+            # the active adaptive profile, memory ceilings, and shared model lock.
+            if self._profile_owner_token is not None:
+                return
+            self._active_ram_budget_gb = None
+            self._active_rss_budget_gb = None
+            self.active_profile_name = None
+            if not self.worker.locked_out and self.config.enabled and self.state in (AIState.IDLE, AIState.PROCESSING):
                 self.state = AIState.STANDBY
+        self._release_model_lock()
 
     def _release_model_lock(self):
         # Never release the cross-process lock while any worker process is
@@ -248,15 +255,21 @@ class AIResourceController:
             self._release_model_lock()
             raise
 
-    def _runtime_check(self, *, effective_budget_gb=None):
-        """After load, enforce worker RSS and reserve without re-admitting model budget."""
+    def _runtime_check(self, *, effective_budget_gb=None, effective_rss_budget_gb=None):
+        """After load, enforce worker footprint, RSS ceiling, and system reserve."""
         self._check_restrictions()
         with self._state_lock:
             active_budget = self._active_ram_budget_gb
-        budget_gb = float(
+            active_rss_budget = getattr(self, "_active_rss_budget_gb", None)
+        footprint_budget = float(
             effective_budget_gb if effective_budget_gb is not None
             else active_budget if active_budget is not None
             else self.config.ram_budget_gb
+        )
+        rss_budget = float(
+            effective_rss_budget_gb if effective_rss_budget_gb is not None
+            else active_rss_budget if active_rss_budget is not None
+            else footprint_budget
         )
         metrics = self._sample()
         if metrics["process_rss_gb"] is None:
@@ -265,9 +278,9 @@ class AIResourceController:
             raise ResourceViolation("Worker physical footprint measurement is unavailable.")
         if metrics["system_available_gb"] is None:
             raise ResourceViolation("System-wide available memory measurement is unavailable.")
-        if metrics["process_rss_gb"] > budget_gb:
+        if metrics["process_rss_gb"] > rss_budget:
             raise ResourceViolation("Worker RSS exceeded the configured process budget.")
-        if metrics["process_footprint_gb"] > budget_gb:
+        if metrics["process_footprint_gb"] > footprint_budget:
             raise ResourceViolation("Worker physical footprint exceeded the configured monitored budget.")
         if metrics["system_available_gb"] < MEMORY_RESERVE_GB:
             raise ResourceViolation("System memory reserve fell below the runtime minimum.")
@@ -577,8 +590,11 @@ class AIResourceController:
                 and (getattr(self.worker, "is_running", False) or getattr(self.worker, "model_loaded", False))
             )
             self.worker.resume()
+            owner_token = object()
             with self._state_lock:
+                self._profile_owner_token = owner_token
                 self._active_ram_budget_gb = eff_budget
+                self._active_rss_budget_gb = None
                 self.active_profile_name = profile_name
             self._set_state(AIState.LOADING if (need_fresh_worker or not self.model_loaded) else AIState.PROCESSING)
 
@@ -629,10 +645,16 @@ class AIResourceController:
                 self.worker.close()
                 self._release_model_lock()
                 with self._state_lock:
-                    self._active_ram_budget_gb = None
-                    self.active_profile_name = None
+                    if self._profile_owner_token is owner_token:
+                        self._profile_owner_token = None
+                        self._active_ram_budget_gb = None
+                        self._active_rss_budget_gb = None
+                        self.active_profile_name = None
                 self._set_state(AIState.STANDBY)
             else:
+                with self._state_lock:
+                    if self._profile_owner_token is owner_token:
+                        self._profile_owner_token = None
                 self._set_state(AIState.IDLE if self.worker.is_running else AIState.STANDBY)
                 # Publish Idle before scheduling a zero-second watchdog. If it
                 # unloads immediately, the unload callback can then publish
@@ -644,8 +666,11 @@ class AIResourceController:
                 self.worker.emergency_stop()
             self._release_model_lock()
             with self._state_lock:
-                self._active_ram_budget_gb = None
-                self.active_profile_name = None
+                if self._profile_owner_token is owner_token:
+                    self._profile_owner_token = None
+                    self._active_ram_budget_gb = None
+                    self._active_rss_budget_gb = None
+                    self.active_profile_name = None
             resource_error = self._resource_failure_after_worker_stop()
             if resource_error is not None:
                 raise ResourceViolation(resource_error)
@@ -660,8 +685,11 @@ class AIResourceController:
                 self.worker.emergency_stop()
             self._release_model_lock()
             with self._state_lock:
-                self._active_ram_budget_gb = None
-                self.active_profile_name = None
+                if self._profile_owner_token is owner_token:
+                    self._profile_owner_token = None
+                    self._active_ram_budget_gb = None
+                    self._active_rss_budget_gb = None
+                    self.active_profile_name = None
             if self.worker.locked_out:
                 self.record_security_lockout(str(exc))
             self._set_state(AIState.SECURITY_LOCKOUT if self.worker.locked_out else AIState.ERROR)
@@ -671,8 +699,11 @@ class AIResourceController:
                 self._resource_stop(exc)
             self._release_model_lock()
             with self._state_lock:
-                self._active_ram_budget_gb = None
-                self.active_profile_name = None
+                if self._profile_owner_token is owner_token:
+                    self._profile_owner_token = None
+                    self._active_ram_budget_gb = None
+                    self._active_rss_budget_gb = None
+                    self.active_profile_name = None
             raise
         except Exception as exc:
             # Never leave a loaded model behind after a failed request. The
@@ -680,8 +711,11 @@ class AIResourceController:
             self.worker.emergency_stop()
             self._release_model_lock()
             with self._state_lock:
-                self._active_ram_budget_gb = None
-                self.active_profile_name = None
+                if self._profile_owner_token is owner_token:
+                    self._profile_owner_token = None
+                    self._active_ram_budget_gb = None
+                    self._active_rss_budget_gb = None
+                    self.active_profile_name = None
             if self._emergency.is_set() or generation != self._generation:
                 if not self.config.enabled or self._emergency.is_set():
                     self._set_state(AIState.DISABLED)
@@ -825,6 +859,285 @@ class AIResourceController:
                     avail = _read_avail()
                     continue
                 raise
+
+    def infer_adaptive_conversation(self, session, user_text, state, *,
+                                    retry_policy=None, cancel_event=None,
+                                    host_cpu_count=None, sleep_fn=None,
+                                    expected_generation=None):
+        """Adaptive physical-footprint conversation inference with separate RSS ceiling.
+
+        Preserves the full 1.5 GiB system reserve, fails closed when memory or
+        memory-pressure validation is unavailable, trims only older conversation
+        history (never system instructions or current user message), and unloads
+        immediately after completion.
+        """
+        if not self._request_slot.acquire(blocking=False):
+            raise RuntimeError("An AI request is already in flight.")
+        try:
+            return self._infer_adaptive_conversation_owned(
+                session, user_text, state,
+                retry_policy=retry_policy, cancel_event=cancel_event,
+                host_cpu_count=host_cpu_count, sleep_fn=sleep_fn,
+                expected_generation=expected_generation,
+            )
+        finally:
+            self._request_slot.release()
+
+    def _infer_adaptive_conversation_owned(self, session, user_text, state, *,
+                                           retry_policy=None, cancel_event=None,
+                                           host_cpu_count=None, sleep_fn=None,
+                                           expected_generation=None):
+        import os
+        import time
+        from .adaptive_resources import (
+            AdaptiveRetryPolicy, estimate_prompt_tokens, select_adaptive_footprint_profile,
+        )
+
+        with self._control_lock:
+            if not self.config.enabled or self._emergency.is_set():
+                self._set_state(AIState.DISABLED)
+                raise WorkerCancelled("AI is disabled; inference startup refused.")
+            if self.worker.locked_out:
+                self._set_state(AIState.SECURITY_LOCKOUT)
+                raise IsolationError("Worker is locked out pending explicit security review.")
+            if self._resource_blocked:
+                raise ResourceViolation("AI is stopped after a resource violation; explicitly re-enable it to retry.")
+            if (self.config.model != "qwen3-1.7b" or self.config.gpu_acceleration or
+                    self.config.gpu_offload_layers != 0):
+                raise ValueError("Experimental inference currently requires Qwen3-1.7B in CPU-only mode.")
+            generation = self._generation if expected_generation is None else expected_generation
+            if generation != self._generation or (cancel_event is not None and cancel_event.is_set()):
+                raise WorkerCancelled("AI request was cancelled before startup.")
+
+        # Verify memory pressure & low power restrictions before footprint admission.
+        self._check_restrictions()
+        policy = retry_policy or AdaptiveRetryPolicy()
+        cpus = host_cpu_count if host_cpu_count is not None else max(1, os.cpu_count() or 1)
+        sleeper = sleep_fn or time.sleep
+        max_ctx = int(self.config.context_tokens)
+        max_ram_gb = float(self.config.ram_budget_gb)
+        # Calculate complete base prompt tokens including SYSTEM_PROMPT, formatted state, and user message.
+        from .conversation import ConversationSession
+        empty_sess = ConversationSession()
+        base_only_prompt = empty_sess.build_adaptive_prompt(user_text, state, max_prompt_tokens=max_ctx)
+        base_only_tokens = estimate_prompt_tokens(base_only_prompt)
+        min_reply_tokens = min(int(self.config.max_generated_tokens), 128)
+
+        def _read_avail():
+            metrics = self._sample()
+            return metrics["system_available_gb"]
+
+        avail = _read_avail()
+        if avail is None:
+            raise ResourceViolation("System-wide available memory measurement is unavailable.")
+
+        # Respect configured manual CPU thread and RAM caps as hard maximums.
+        max_threads = min(int(self.config.cpu_threads), 2)
+        profile = select_adaptive_footprint_profile(
+            max_ram_budget_gb=max_ram_gb,
+            max_cpu_threads=max_threads,
+            max_context_tokens=max_ctx,
+            system_available_gb=avail,
+            prompt_tokens=base_only_tokens,
+            max_generated_tokens=min_reply_tokens,
+            host_cpu_count=cpus,
+            reserve_gb=MEMORY_RESERVE_GB,
+        )
+        if profile is None:
+            self._set_state(AIState.WAITING_FOR_RESOURCES)
+            ready, _ = policy.wait_for_stable_memory(
+                _read_avail,
+                1.5 + MEMORY_RESERVE_GB,
+                cancel_event=cancel_event or self._emergency,
+                sleep_fn=sleeper,
+            )
+            with self._control_lock:
+                if (generation != self._generation or not self.config.enabled
+                        or self._emergency.is_set()
+                        or (cancel_event is not None and cancel_event.is_set())):
+                    self._set_state(AIState.STANDBY if self.config.enabled and not self._emergency.is_set() else AIState.DISABLED)
+                    raise WorkerCancelled("Deferred conversation cancelled while waiting for resources.")
+            if not ready:
+                self._set_state(AIState.STANDBY)
+                raise ResourceViolation("Insufficient available memory after bounded adaptive wait.")
+            avail = _read_avail()
+            profile = select_adaptive_footprint_profile(
+                max_ram_budget_gb=max_ram_gb,
+                max_cpu_threads=max_threads,
+                max_context_tokens=max_ctx,
+                system_available_gb=avail,
+                prompt_tokens=base_only_tokens,
+                max_generated_tokens=min_reply_tokens,
+                host_cpu_count=cpus,
+                reserve_gb=MEMORY_RESERVE_GB,
+            )
+            if profile is None:
+                raise ResourceViolation("Insufficient available memory for safe conversation profile.")
+
+        # Fit history cleanly inside the selected profile's context minus response allowance.
+        eff_max_gen = min(int(self.config.max_generated_tokens), max(96, profile.context_tokens - base_only_tokens))
+        fitted_prompt = session.build_adaptive_prompt(
+            user_text, state, max_prompt_tokens=max(base_only_tokens, profile.context_tokens - eff_max_gen)
+        )
+        with self._control_lock:
+            if (generation != self._generation or not self.config.enabled
+                    or self._emergency.is_set()
+                    or (cancel_event is not None and cancel_event.is_set())):
+                raise WorkerCancelled("Inference cancelled before worker startup.")
+            if self._resource_blocked:
+                raise ResourceViolation("AI is stopped after a resource violation; explicitly re-enable it to retry.")
+            need_fresh_worker = (
+                getattr(self.worker, "is_running", False)
+                or getattr(self.worker, "model_loaded", False)
+            )
+            self.worker.resume()
+            owner_token = object()
+            with self._state_lock:
+                self._profile_owner_token = owner_token
+                self._active_rss_budget_gb = profile.effective_rss_budget_gb
+                self._active_ram_budget_gb = profile.ram_budget_gb
+                self.active_profile_name = profile.name
+        try:
+            if need_fresh_worker:
+                self.worker.close()
+                self._release_model_lock()
+            with self._control_lock:
+                if (generation != self._generation or not self.config.enabled
+                        or self._emergency.is_set()
+                        or (cancel_event is not None and cancel_event.is_set())):
+                    raise WorkerCancelled("Inference cancelled before worker startup.")
+            self._set_state(AIState.LOADING)
+            self._ensure_monitor()
+
+            def admit_before_load():
+                with self._control_lock:
+                    if (generation != self._generation or not self.config.enabled
+                            or self._emergency.is_set()
+                            or (cancel_event is not None and cancel_event.is_set())):
+                        raise WorkerCancelled("Inference cancelled before model admission.")
+                self._preload_admit(
+                    effective_budget_gb=profile.ram_budget_gb,
+                    effective_context_tokens=profile.context_tokens,
+                )
+
+            self._set_state(AIState.PROCESSING)
+            try:
+                result = self.worker.infer_synthetic(
+                    fitted_prompt,
+                    cpu_threads=profile.cpu_threads,
+                    context_tokens=profile.context_tokens,
+                    max_generated_tokens=eff_max_gen,
+                    gpu_offload_layers=0,
+                    defer_idle_unload=True,
+                    before_model_load=admit_before_load,
+                )
+            except BaseException as exc:
+                res_err = self._resource_failure_after_worker_stop()
+                if res_err and not isinstance(exc, (IsolationError, ResourceViolation)):
+                    raise ResourceViolation(res_err) from exc
+                raise
+            with self._control_lock:
+                if (generation != self._generation or not self.config.enabled
+                        or self._emergency.is_set()
+                        or (cancel_event is not None and cancel_event.is_set())):
+                    raise WorkerCancelled("Inference cancelled before result publication.")
+            if self._resource_blocked:
+                raise ResourceViolation("AI stopped after a runtime resource violation.")
+            self.last_runtime_metrics = self._runtime_check(
+                effective_budget_gb=profile.ram_budget_gb,
+                effective_rss_budget_gb=profile.effective_rss_budget_gb,
+            )
+            with self._control_lock:
+                if (generation != self._generation or not self.config.enabled
+                        or self._emergency.is_set()
+                        or (cancel_event is not None and cancel_event.is_set())):
+                    raise WorkerCancelled("Inference cancelled before result publication.")
+            return {
+                "result": result,
+                "profile": profile.name,
+                "context_tokens": profile.context_tokens,
+                "cpu_threads": profile.cpu_threads,
+                "footprint_budget_gb": profile.ram_budget_gb,
+                "rss_budget_gb": profile.effective_rss_budget_gb,
+                "max_generated_tokens": eff_max_gen,
+            }
+        except WorkerCancelled:
+            if self.worker.is_running:
+                self.worker.emergency_stop()
+            resource_error = self._resource_failure_after_worker_stop()
+            if resource_error is not None:
+                raise ResourceViolation(resource_error)
+            if self._emergency.is_set() or generation != self._generation:
+                if not self.config.enabled or self._emergency.is_set():
+                    self._set_state(AIState.DISABLED)
+            raise
+        except ResourceViolation as exc:
+            if generation == self._generation and not self._emergency.is_set():
+                self._resource_stop(exc)
+            raise
+        except IsolationError as exc:
+            self.last_error = str(exc)
+            if self.worker.is_running:
+                self.worker.emergency_stop()
+            self.record_security_lockout(str(exc))
+            raise
+        except Exception as exc:
+            self.worker.emergency_stop()
+            if self._emergency.is_set() or generation != self._generation:
+                if not self.config.enabled or self._emergency.is_set():
+                    self._set_state(AIState.DISABLED)
+                raise WorkerCancelled("AI request was cancelled.") from exc
+            self.last_error = str(exc)
+            self._set_state(AIState.ERROR)
+            raise
+        finally:
+            try:
+                self.worker.close()
+            finally:
+                self._release_model_lock()
+                with self._state_lock:
+                    if self._profile_owner_token is owner_token:
+                        self._profile_owner_token = None
+                        self._active_rss_budget_gb = None
+                        self._active_ram_budget_gb = None
+                        self.active_profile_name = None
+                    if (not self.worker.locked_out and not self._resource_blocked
+                            and self.config.enabled and not self._emergency.is_set()):
+                        self.state = AIState.STANDBY
+
+    def infer_adaptive_conversation_async(self, session, user_text, state, *,
+                                          retry_policy=None, cancel_event=None):
+        """Run adaptive physical-footprint conversation off the AppKit thread."""
+        if not self._request_slot.acquire(blocking=False):
+            future = Future()
+            future.set_exception(RuntimeError("An AI request is already in flight."))
+            return future
+        with self._control_lock:
+            submitted_generation = self._generation
+        future = Future()
+
+        def run():
+            if not future.set_running_or_notify_cancel():
+                self._request_slot.release()
+                return
+            try:
+                outcome = self._infer_adaptive_conversation_owned(
+                    session, user_text, state,
+                    retry_policy=retry_policy, cancel_event=cancel_event,
+                    expected_generation=submitted_generation,
+                )
+                future.set_result(outcome)
+            except BaseException as exc:
+                future.set_exception(exc)
+            finally:
+                self._request_slot.release()
+
+        try:
+            threading.Thread(target=run, name="kitty-ai-adaptive-chat", daemon=True).start()
+        except BaseException as exc:
+            self._request_slot.release()
+            future.set_exception(exc)
+        return future
 
     def infer_synthetic_adaptive_async(self, prompt, *, mode=None, retry_policy=None,
                                        cancel_event=None):

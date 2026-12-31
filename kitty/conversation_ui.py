@@ -3,17 +3,33 @@ import objc
 import AppKit as A
 from PyObjCTools import AppHelper
 
+from .assistant import HELP, intent as rule_intent, status_text
 from .conversation import (
     ACTION_LABELS, ConversationSession, append_bounded_transcript,
     action_is_current, parse_model_reply, validate_action,
 )
+from .organizer_ipc import contains_untrusted_path_reference, detect_organizer_intent
+from .organizer_launcher import launch_or_activate_organizer
 
 
 class _ChatInputTextView(A.NSTextView):
-    """Typed chat only; clipboard paste is disabled in the LLM input field."""
+    """Editable chat input supporting plain-text Cmd+V, Cmd+C/X/A/Z/Shift+Z, and Enter/Shift+Enter."""
 
     def paste_(self, sender):
-        return None
+        # Accept explicitly pasted plain text only (no attachments, images, or file URLs).
+        return objc.super(_ChatInputTextView, self).pasteAsPlainText_(sender)
+
+    def doCommandBySelector_(self, selector):
+        if selector == "insertNewline:":
+            event = A.NSApp.currentEvent()
+            flags = int(event.modifierFlags()) if event is not None else 0
+            if flags & A.NSEventModifierFlagShift:
+                return objc.super(_ChatInputTextView, self).doCommandBySelector_(selector)
+            controller = getattr(self, "_chat_controller", None)
+            if controller is not None:
+                controller.sendMessage_(self)
+                return
+        return objc.super(_ChatInputTextView, self).doCommandBySelector_(selector)
 
 
 class _ConversationWindowController(A.NSObject):
@@ -62,6 +78,8 @@ class _ConversationWindowController(A.NSObject):
         self.input_text = _ChatInputTextView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 440, 48))
         self.input_text.setEditable_(True)
         self.input_text.setRichText_(False)
+        self.input_text.setAllowsUndo_(True)
+        self.input_text._chat_controller = self
         self.input_scroll.setDocumentView_(self.input_text)
         content.addSubview_(self.input_scroll)
 
@@ -96,21 +114,34 @@ class _ConversationWindowController(A.NSObject):
         return button
 
     @objc.python_method
-    def _refresh_status(self):
-        if not self.ai_controller.config.enabled:
+    def _refresh_status(self, override_status=None):
+        if override_status is not None:
+            status = override_status
+        elif not self.ai_controller.config.enabled:
             status = "AI disabled"
+        elif self.ai_controller.worker.locked_out:
+            status = "Security lockout"
         elif self.ai_controller.state.value == "Waiting for resources":
-            status = "Waiting for resources…"
+            status = "Waiting for resources"
+        elif self.ai_controller.state.value == "Loading":
+            status = "Loading model"
+        elif self.ai_controller.state.value in ("Processing", "Running"):
+            status = "Generating response"
+        elif self.ai_controller.state.value == "Blocked":
+            status = "Insufficient memory"
         elif getattr(self.ai_controller, "active_profile_name", None):
-            status = f"{self.ai_controller.active_profile_name}"
+            prof = self.ai_controller.active_profile_name
+            if "Eco" in prof or "Compact" in prof:
+                status = f"Reduced-resource mode ({prof})"
+            else:
+                status = f"AI ready ({prof})"
+        elif not self.ai_controller.model_loaded:
+            status = "Model unloaded"
         else:
-            status = self.ai_controller.model_status
+            status = "AI ready"
         self.status_label.setStringValue_(status)
         busy = bool(self.future and not self.future.done())
-        self.send_button.setEnabled_(
-            self.ai_controller.config.enabled and self.ai_controller.model_installed
-            and not self.ai_controller.worker.locked_out and not busy
-        )
+        self.send_button.setEnabled_(not busy)
         self.cancel_button.setEnabled_(busy)
 
     def cancelRequest_(self, sender):
@@ -146,11 +177,36 @@ class _ConversationWindowController(A.NSObject):
         if self.future is not None and not self.future.done():
             return
         user_text = str(self.input_text.string()).strip()
-        try:
-            prompt = self.session.build_prompt(user_text, self._kitty_state())
-        except ValueError as exc:
-            self._append(f"\nKitty: {exc}\n")
+        # Route file-organization intents deterministically BEFORE calling the LLM.
+        # LLM output can never authorize or trigger filesystem operations.
+        org_intent = detect_organizer_intent(user_text)
+        if org_intent is not None:
+            self.input_text.setString_("")
+            self._handle_organizer_intent(user_text, org_intent)
             return
+        if not self.ai_controller.config.enabled:
+            self.input_text.setString_("")
+            self._handle_disabled_ai_message(user_text)
+            return
+        if self.ai_controller.worker.locked_out:
+            self.input_text.setString_("")
+            self._append(f"\nYou: {user_text}\nKitty: Local AI is locked out for safety. Restart CursorKitty after reviewing the security warning.\n")
+            return
+        if not self.ai_controller.model_installed:
+            self.input_text.setString_("")
+            self._append(f"\nYou: {user_text}\nKitty: Local Qwen model is not installed. Enable/install the configured offline model before chatting with AI.\n")
+            return
+        # When using adaptive conversation controller, let build_adaptive_prompt trim old history
+        # instead of rejecting early on the legacy non-adaptive MAX_PROMPT_BYTES check.
+        use_adaptive = hasattr(self.ai_controller, "infer_adaptive_conversation_async")
+        if not use_adaptive:
+            try:
+                prompt = self.session.build_prompt(user_text, self._kitty_state())
+            except ValueError as exc:
+                self._append(f"\nKitty: {exc}\n")
+                return
+        else:
+            prompt = None
         self.input_text.setString_("")
         self._append(f"\nYou: {user_text}\nKitty: Thinking…\n")
         self.pending_action = None
@@ -162,15 +218,87 @@ class _ConversationWindowController(A.NSObject):
         self.request_generation += 1
         generation = self.request_generation
         ai_generation = self.ai_controller.lifecycle_generation
-        self.future = self.ai_controller.infer_synthetic_adaptive_async(
-            prompt, mode=self.ai_controller.effective_mode
-        )
+        if use_adaptive:
+            self.future = self.ai_controller.infer_adaptive_conversation_async(
+                self.session, user_text, self._kitty_state()
+            )
+        else:
+            self.future = self.ai_controller.infer_synthetic_adaptive_async(
+                prompt, mode=self.ai_controller.effective_mode
+            )
         self._refresh_status()
 
         def completed(done):
             AppHelper.callAfter(self._complete_response, generation, ai_generation, user_text, done)
 
         self.future.add_done_callback(completed)
+
+    @objc.python_method
+    def _handle_disabled_ai_message(self, user_text):
+        self._append(f"\nYou: {user_text}\n")
+        action = rule_intent(user_text)
+        host = self.app_controller
+        if action == "status":
+            brain = host.brain
+            self._append(f"Kitty: {status_text(brain.character, brain.energy, brain.mood, brain.bond, host.mode)}\n")
+        elif action in ("play", "pause", "chase"):
+            host.chooseMode_(host.mode_items[action])
+            self._append(f"Kitty: {ACTION_LABELS[action]}.\n")
+        elif action == "calm":
+            host.calmDown_(None)
+            self._append("Kitty: Taking a breath.\n")
+        elif action in ("shadow", "snow"):
+            if host.switch_character(action):
+                label = "Shadow Cat" if action == "shadow" else "Snow Cat"
+                self._append(f"Kitty: Switched to {label}.\n")
+            else:
+                self._append(f"Kitty: Could not load {action} sprites.\n")
+        elif action == "toggle_cat":
+            target = "snow" if host.view.character == "shadow" else "shadow"
+            if host.switch_character(target):
+                label = "Shadow Cat" if target == "shadow" else "Snow Cat"
+                self._append(f"Kitty: Switched to {label}.\n")
+            else:
+                self._append(f"Kitty: Could not load {target} sprites.\n")
+        elif action == "help":
+            self._append(f"Kitty: {HELP}\n")
+        else:
+            self._append(
+                "Kitty: Local AI is currently disabled, so I can only respond to quick commands right now.\n"
+                "To chat freely with the local Qwen3 1.7B model, open the paw menu → Local AI → Enable local AI.\n"
+            )
+
+    @objc.python_method
+    def _handle_organizer_intent(self, user_text, org_intent):
+        self._append(f"\nYou: {user_text}\n")
+        path_note = ""
+        if contains_untrusted_path_reference(user_text):
+            path_note = (
+                "\nNote: Paths mentioned in chat are never treated as filesystem authorization. "
+                "Please choose files or an authorized disposable folder in the native picker.\n"
+            )
+        labels = {
+            "organize": "Opening the sandboxed File Organizer to select, review, and explicitly approve moves or renames.",
+            "analyze": "Opening the sandboxed File Organizer so you can pick a folder or files to analyze (TXT/CSV/JSON, rules-based).",
+            "suggest_names": "Opening the sandboxed File Organizer to generate filename suggestions for your review.",
+            "preview": "Opening the sandboxed File Organizer so you can inspect proposed changes before approving anything.",
+            "rename": "Opening the sandboxed File Organizer where you can review and independently approve a rename.",
+            "move": "Opening the sandboxed File Organizer where you can review and independently approve a move.",
+            "undo": "Opening the sandboxed File Organizer so you can review History and confirm Undo Last Op or Undo Last Batch.",
+        }
+        result = launch_or_activate_organizer(
+            on_async_error=lambda err: AppHelper.callAfter(
+                self._append, f"\nKitty: Organizer launch failed: {err}\n"
+            )
+        )
+        if result.get("ok"):
+            self._append(
+                f"Kitty: {labels.get(org_intent, labels['organize'])}{path_note}"
+                f"({result.get('message', '')})\n"
+                "All file access, approvals, journaling, and Undo stay isolated inside CursorKittyFileOrganizer.app.\n"
+            )
+        else:
+            self._append(f"Kitty: I couldn’t open the File Organizer ({result.get('message', 'unavailable')}).\n")
 
     def _complete_response(self, generation, ai_generation, user_text, future):
         if (generation != self.request_generation
